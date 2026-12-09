@@ -20,7 +20,7 @@ main{padding:22px;max-width:1600px;width:100%;margin:auto}.toolbar{display:flex;
 <body>
 <div class="layout">
 <aside class="side">
-  <div class="brand">Equity Intelligence V6 · Investor Intelligence</div>
+  <div class="brand">Equity Intelligence V8 · Financial & Valuation Tracker</div>
   <div class="small">Evidence → Metrics → Decision</div>
   <div class="nav">
     <button class="active" data-tab="overview">1 · Synthèse</button>
@@ -35,6 +35,7 @@ main{padding:22px;max-width:1600px;width:100%;margin:auto}.toolbar{display:flex;
     <button data-tab="scenarios">10 · Scénarios</button>
     <button data-tab="score">11 · Score final</button>
     <button data-tab="audit">12 · Traçabilité</button>
+    <button data-tab="forecasts">13 · Prévisions</button>
   </div>
   <div style="margin-top:26px" class="legend">
     <b>Règle :</b> un chiffre financier n'entre dans le modèle que s'il possède un identifiant de source, une période, une unité, une définition et le lien vers le document primaire quand celui-ci est disponible.
@@ -142,8 +143,19 @@ main{padding:22px;max-width:1600px;width:100%;margin:auto}.toolbar{display:flex;
   </section>
 
   <section id="tab-history" class="tab hide">
-    <div class="section card"><h2>Historique 5–10 ans</h2><div id="history"></div></div>
+    <div class="section card"><h2>Historique KPI — bascule annuelle / trimestrielle</h2>
+      <div class="toolbar"><button class="btn primary" id="periodAnnual" onclick="setHistoryPeriod('annual')">Annuel</button><button class="btn" id="periodQuarter" onclick="setHistoryPeriod('quarterly')">Trimestriel</button></div>
+      <div id="historyKpiCards" class="grid c4"></div><div class="chartgrid" style="margin-top:12px">
+        <div class="card chartcard"><h3>Chiffre d'affaires / croissance</h3><div id="historyRevenueChart"></div></div>
+        <div class="card chartcard"><h3>Marges nettes, OCF et FCF</h3><div id="historyMarginsChart"></div></div>
+        <div class="card chartcard"><h3>EBITDA / résultat net</h3><div id="historyProfitChart"></div></div>
+        <div class="card chartcard"><h3>OCF / FCF</h3><div id="historyCashChart"></div></div>
+      </div><div id="history"></div>
+    </div>
+    <div class="section card"><h2>Valorisation historique</h2><p class="small">P/E, P/FCF, P/OCF, EV/EBITDA et PEG. Les séries historiques ne sont tracées que si cours historiques et fondamentaux correspondants sont disponibles à chaque date. Aucune valeur historique ne sera extrapolée à partir du seul multiple actuel.</p><div class="chartgrid"><div class="card"><h3>P/E</h3><div id="peHistoryChart"></div></div><div class="card"><h3>P/FCF et P/OCF</h3><div id="cashMultipleChart"></div></div><div class="card"><h3>EV/EBITDA</h3><div id="evEbitdaChart"></div></div><div class="card"><h3>PEG</h3><div id="pegHistoryChart"></div></div></div><div id="valuationHistoryNote" class="note">Données historiques de marché non encore fournies.</div></div>
+    <div class="section card"><h2>Backlog / RPO / carnet de commandes</h2><p class="small">Extraction opportuniste des facts SEC. Les données dimensionnées ou personnalisées peuvent nécessiter une lecture du filing source.</p><div id="backlogTable"></div></div>
   </section>
+  <section id="tab-forecasts" class="tab hide"><div class="section card"><h2>Prévisions du Google Sheet</h2><p class="small">Lecture seule des perspectives CA, EPS, EBITDA et multiples estimés. Les lignes sont filtrées par ticker analysé.</p><div id="sheetStatus" class="note">Connexion Google Sheets non configurée.</div><div id="forecastTable"></div><button class="btn primary" style="margin-top:12px" onclick="loadForecasts()">Actualiser les prévisions</button></div></section>
 
   <section id="tab-ecosystem" class="tab hide">
     <div class="section grid c3">
@@ -201,7 +213,8 @@ main{padding:22px;max-width:1600px;width:100%;margin:auto}.toolbar{display:flex;
 
 <script>
 let API=window.location.origin;
-let state={company:null,filings:[],facts:[],metrics:{},ratios:{},history:[],quarterly:[],investor:{},market:{},audit:[],signals:{}};
+let state={company:null,filings:[],facts:[],metrics:{},ratios:{},history:[],quarterly:[],investor:{},market:{},audit:[],signals:{},backlog:[]};
+let historyPeriod="annual";
 
 document.querySelectorAll(".nav button").forEach(b=>b.onclick=()=>{document.querySelectorAll(".nav button").forEach(x=>x.classList.toggle("active",x===b));document.querySelectorAll(".tab").forEach(x=>x.classList.add("hide"));document.getElementById("tab-"+b.dataset.tab).classList.remove("hide")});
 
@@ -220,7 +233,7 @@ async function loadCompany(analyzeNew=false){
     const fresh=await r.json();
     const prevAcc=new Set((previous?.filings||[]).map(x=>x.accession));
     fresh.new_filings=previous ? (fresh.filings||[]).filter(x=>!prevAcc.has(x.accession) && ["10-Q","10-K","20-F","40-F"].includes(x.form)) : [];
-    state=fresh; render();
+    state=fresh; render(); loadForecasts();
     document.getElementById("engineStatus").textContent="Données SEC chargées";
     localStorage.setItem("equity-engine-v6-"+t,JSON.stringify(state));
     if(analyzeNew){
@@ -291,8 +304,27 @@ function calcInvestorValuation(){
 }
 function projectionSvg(data, series){return chartSvg(data.map(x=>({...x,quarter:String(x.year)})),series.map(s=>({key:s[0],label:s[1],cls:s[2],dot:s[3]})),{money:true,min:0,yearAxis:true});}
 
+function setHistoryPeriod(p){historyPeriod=p;document.getElementById('periodAnnual').classList.toggle('primary',p==='annual');document.getElementById('periodQuarter').classList.toggle('primary',p==='quarterly');renderHistory();}
 function renderHistory(){
- const h=state.history||[];document.getElementById("history").innerHTML=h.length?renderTable(["Année","Revenue","Operating income","Net income","CFO","Capex","FCF","Source"],h.map(x=>`<tr><td>${x.year}</td><td>${fmt(x.revenue,"money")}</td><td>${fmt(x.operating_income,"money")}</td><td>${fmt(x.net_income,"money")}</td><td>${fmt(x.cfo,"money")}</td><td>${fmt(x.capex,"money")}</td><td>${fmt(x.fcf,"money")}</td><td>${renderSource(x.source||{})}</td></tr>`)): '<div class="empty">Historique non disponible.</div>';
+ const annual=[...(state.history||[])].sort((a,b)=>String(a.year).localeCompare(String(b.year))), quarterly=[...(state.quarterly||[])].sort((a,b)=>String(a.period_end).localeCompare(String(b.period_end))); const isA=historyPeriod==='annual';
+ const h=isA?annual.slice(-5):quarterly.slice(-20); const label=x=>isA?String(x.year):qLabel(x);
+ const revenue=h.map((x,i)=>({...x,quarter:label(x),revenue_yoy:isA&&i>0&&h[i-1].revenue?x.revenue/h[i-1].revenue-1:x.revenue_yoy}));
+ const kpis=[['Croissance CA',revenue.length>1&&revenue.at(-1).revenue_yoy!=null?fmt(revenue.at(-1).revenue_yoy,'pct'):'—'],['Marge nette',fmt(revenue.at(-1)?.net_margin,'pct')],['Marge OCF',fmt(revenue.at(-1)?.ocf_margin,'pct')],['Marge FCF',fmt(revenue.at(-1)?.fcf_margin,'pct')]];
+ document.getElementById('historyKpiCards').innerHTML=kpis.map(x=>`<div class="card"><div class="label">${x[0]}</div><div class="k">${x[1]}</div></div>`).join('');
+ const axis=revenue.map(x=>({...x,quarter:label(x)}));
+ document.getElementById('historyRevenueChart').innerHTML=chartSvg(axis,[{key:'revenue',label:'CA',cls:'chartBar'}],{bars:true,money:true});
+ document.getElementById('historyMarginsChart').innerHTML=chartSvg(axis,[{key:'net_margin',label:'Marge nette',cls:'line1',dot:'dot1'},{key:'ocf_margin',label:'Marge OCF',cls:'line2',dot:'dot2'},{key:'fcf_margin',label:'Marge FCF',cls:'line3',dot:'dot3'}],{pct:true});
+ document.getElementById('historyProfitChart').innerHTML=chartSvg(axis,[{key:'ebitda',label:'EBITDA',cls:'chartBar'},{key:'net_income',label:'Résultat net',cls:'chartBar2'}],{doubleBars:true,money:true});
+ document.getElementById('historyCashChart').innerHTML=chartSvg(axis,[{key:'cfo',label:'OCF',cls:'chartBar'},{key:'fcf',label:'FCF',cls:'chartBar2'}],{doubleBars:true,money:true});
+ const rows=axis.slice().reverse().map(x=>`<tr><td>${esc(label(x))}</td><td>${fmt(x.revenue,'money')}</td><td>${fmt(x.revenue_yoy,'pct')}</td><td>${fmt(x.net_margin,'pct')}</td><td>${fmt(x.ocf_margin,'pct')}</td><td>${fmt(x.fcf_margin,'pct')}</td><td>${fmt(x.ebitda,'money')}</td><td>${fmt(x.fcf,'money')}</td></tr>`);
+ document.getElementById('history').innerHTML=rows.length?renderTable([isA?'Exercice':'Trimestre','CA','Croissance YoY','Marge nette','Marge OCF','Marge FCF','EBITDA','FCF'],rows):'<div class="empty">Historique indisponible.</div>';
+ const b=state.backlog||[];document.getElementById('backlogTable').innerHTML=b.length?renderTable(['Période','Indicateur XBRL','Valeur','Unité','Formulaire','Tag SEC'],b.map(x=>`<tr><td>${esc(x.period_end)}</td><td>${esc(x.tag.toLowerCase().includes('current')?'RPO courant / indicateur current':'Backlog / RPO')}</td><td>${fmt(x.value,x.unit==='USD'?'money':'number')}</td><td>${esc(x.unit)}</td><td>${esc(x.form)}</td><td class="mono">${esc(x.tag)}</td></tr>`)):'<div class="empty">Aucun backlog/RPO identifié dans companyfacts. Vérifier le 10-K/10-Q : certains émetteurs publient cette donnée en tableaux dimensionnés ou dans leurs notes.</div>';
+}
+async function loadForecasts(){
+ const ticker=state.company?.ticker||document.getElementById('ticker').value.trim().toUpperCase(); if(!ticker){document.getElementById('sheetStatus').textContent='Analyse d’abord un ticker.';return;}
+ try{const r=await fetch(`${API}/api/forecasts?symbol=${encodeURIComponent(ticker)}`);const d=await r.json();document.getElementById('sheetStatus').textContent=d.available?`Google Sheets · ${d.count} ligne(s) pour ${ticker} · lecture seule`:(d.reason||'Connexion indisponible');
+ const rows=(d.rows||[]).map(o=>{const vals=Object.values(o);return `<tr>${vals.map(v=>`<td>${esc(v??'—')}</td>`).join('')}</tr>`});document.getElementById('forecastTable').innerHTML=d.rows?.length?renderTable(d.headers||Object.keys(d.rows[0]),rows):'<div class="empty">Aucune prévision pour ce ticker, ou connexion non configurée.</div>';
+ }catch(e){document.getElementById('sheetStatus').textContent='Erreur Google Sheets : '+e.message;}
 }
 
 function qLabel(z){return z.quarter?`${z.quarter} ${String(z.fy||"").replace(".0","")}`:`${z.year}`;}
@@ -317,11 +349,11 @@ function chartSvg(data, series, opts={}){
 function renderOverviewCharts(){
  const d=qData();
  document.getElementById('quarterRevenueChart').innerHTML=chartSvg(d,[{key:'revenue',label:'Revenue',cls:'chartBar'}],{bars:true,money:true});
- document.getElementById('marginChart').innerHTML=chartSvg(d,[{key:'gross_margin',label:'Marge brute',cls:'line1',dot:'dot1'},{key:'operating_margin',label:'Marge opérationnelle',cls:'line2',dot:'dot2'},{key:'fcf_margin',label:'Marge FCF',cls:'line3',dot:'dot3'}],{pct:true,min:0});
+ document.getElementById('marginChart').innerHTML=chartSvg(d,[{key:'gross_margin',label:'Marge brute',cls:'line1',dot:'dot1'},{key:'operating_margin',label:'Marge opérationnelle',cls:'line2',dot:'dot2'},{key:'fcf_margin',label:'Marge FCF',cls:'line3',dot:'dot3'},{key:'ocf_margin',label:'Marge OCF',cls:'line2',dot:'dot2'},{key:'net_margin',label:'Marge nette',cls:'line1',dot:'dot1'}],{pct:true,min:0});
  document.getElementById('profitCashChart').innerHTML=chartSvg(d,[{key:'net_income',label:'Bénéfice net',cls:'chartBar',dot:'dot1'},{key:'fcf',label:'FCF',cls:'chartBar2',dot:'dot2'}],{doubleBars:true,money:true});
  document.getElementById('growthChart').innerHTML=chartSvg(d,[{key:'revenue_yoy',label:'Revenue YoY',cls:'line1',dot:'dot1'},{key:'fcf_margin',label:'Marge FCF',cls:'line2',dot:'dot2'}],{pct:true,min:0});
- const rows=d.slice().reverse().map(x=>`<tr><td><b>${esc(qLabel(x))}</b><div class="small">${esc(x.period_end||'')}</div></td><td>${fmt(x.revenue,'money')}</td><td class="${x.revenue_yoy!=null&&x.revenue_yoy>=0?'metric-good':'metric-warn'}">${fmt(x.revenue_yoy,'pct')}</td><td>${fmt(x.gross_margin,'pct')}</td><td>${fmt(x.operating_margin,'pct')}</td><td>${fmt(x.net_margin,'pct')}</td><td>${fmt(x.fcf,'money')}</td><td>${fmt(x.fcf_margin,'pct')}</td></tr>`);
- document.getElementById('quarterlyTable').innerHTML=d.length?renderTable(['Trimestre','Revenue','YoY','Marge brute','Marge op.','Marge nette','FCF','Marge FCF'],rows):'<div class="empty">Pas assez de données trimestrielles.</div>';
+ const rows=d.slice().reverse().map(x=>`<tr><td><b>${esc(qLabel(x))}</b><div class="small">${esc(x.period_end||'')}</div></td><td>${fmt(x.revenue,'money')}</td><td class="${x.revenue_yoy!=null&&x.revenue_yoy>=0?'metric-good':'metric-warn'}">${fmt(x.revenue_yoy,'pct')}</td><td>${fmt(x.gross_margin,'pct')}</td><td>${fmt(x.operating_margin,'pct')}</td><td>${fmt(x.net_margin,'pct')}</td><td>${fmt(x.ocf_margin,'pct')}</td><td>${fmt(x.fcf,'money')}</td><td>${fmt(x.fcf_margin,'pct')}</td></tr>`);
+ document.getElementById('quarterlyTable').innerHTML=d.length?renderTable(['Trimestre','Revenue','YoY','Marge brute','Marge op.','Marge nette','Marge OCF','FCF','Marge FCF'],rows):'<div class="empty">Pas assez de données trimestrielles.</div>';
 }
 function renderSignals(){
  const s=state.signals||{}; [["sigGrowth","growth"],["sigMargin","margin"],["sigCash","cash"],["sigBalance","balance"],["sigCapital","capital"],["sigEvidence","evidence"]].forEach(([id,k])=>document.getElementById(id).innerHTML=`<b>${esc(s[k]?.label||"—")}</b><div class="note">${esc(s[k]?.reason||"")}</div>`);

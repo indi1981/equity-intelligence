@@ -11,7 +11,7 @@ It resolves ticker -> CIK -> submissions -> recent filings -> companyfacts -> no
 No market-data or consensus estimates are fabricated here.
 """
 
-import os, re, math, json
+import os, re, math, json, urllib.parse
 try:
     from dotenv import load_dotenv
     load_dotenv()
@@ -48,7 +48,8 @@ STANDARD_TAGS = {
     "cash":["CashAndCashEquivalentsAtCarryingValue","CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents"],
     "equity":["StockholdersEquity","StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest"],
     "current_debt":["ShortTermBorrowings","LongTermDebtCurrent","LongTermDebtAndFinanceLeaseObligationsCurrent"],
-    "noncurrent_debt":["LongTermDebtNoncurrent","LongTermDebtAndFinanceLeaseObligationsNoncurrent"]
+    "noncurrent_debt":["LongTermDebtNoncurrent","LongTermDebtAndFinanceLeaseObligationsNoncurrent"],
+    "da":["DepreciationDepletionAndAmortization","DepreciationDepletionAndAmortizationPropertyPlantAndEquipment"]
 }
 
 def sec_get(url):
@@ -306,6 +307,8 @@ def build_quarterly(facts):
             r["net_margin"]=r["net_income"]/r["revenue"]
         if r.get("fcf") is not None and r.get("revenue"):
             r["fcf_margin"]=r["fcf"]/r["revenue"]
+        if r.get("cfo") is not None and r.get("revenue"):
+            r["ocf_margin"]=r["cfo"]/r["revenue"]
         if r.get("fcf") is not None and r.get("net_income") not in (None,0):
             r["fcf_conversion"]=r["fcf"]/r["net_income"]
         if i>0 and rows[i-1].get("revenue") not in (None,0):
@@ -377,6 +380,27 @@ def twelve_quote(symbol):
     except Exception as e:
         return {"available":False,"provider":"Twelve Data","reason":str(e)}
 
+def extract_backlog(facts):
+    """Best-effort RPO/backlog facts. Companyfacts may omit dimensioned/custom facts."""
+    found=[]
+    for tax, group in facts.get("facts",{}).items():
+        for tag, meta in group.items():
+            low=tag.lower()
+            if not any(k in low for k in ("remainingperformanceobligation", "backlog", "remainingperformance")):
+                continue
+            for unit, arr in meta.get("units",{}).items():
+                for x in arr:
+                    if x.get("form") not in ("10-K","10-Q","20-F","40-F"): continue
+                    val=to_float(x.get("val"))
+                    if val is None or not x.get("end"): continue
+                    found.append({"value":val,"unit":unit,"taxonomy":tax,"tag":tag,"period_end":x.get("end"),"filed":x.get("filed"),"form":x.get("form"),"fy":x.get("fy"),"fp":x.get("fp"),"source":"SEC companyfacts"})
+    # Keep one latest observation per concept/unit/period; preserve distinct RPO tags.
+    best={}
+    for x in found:
+        k=(x["taxonomy"],x["tag"],x["unit"],x["period_end"])
+        if k not in best or (x.get("filed") or "")>(best[k].get("filed") or ""): best[k]=x
+    return sorted(best.values(),key=lambda z:(z.get("period_end") or "",z.get("tag") or ""),reverse=True)[:30]
+
 def build_company(symbol):
     tickers=sec_get(TICKER_URL)
     rec=None
@@ -443,13 +467,20 @@ def build_company(symbol):
     if assets and (cd is not None or ncd is not None): ratio("debt_to_assets",((cd or 0)+(ncd or 0))/assets,"(Current debt + non-current debt) / assets")
 
     history={}
-    for metric in ["revenue","gross_profit","operating_income","net_income","cfo","capex"]:
+    for metric in ["revenue","gross_profit","operating_income","net_income","cfo","capex","da"]:
         for year,(val,tax,tag,x) in annual_history(facts,metric).items():
             history.setdefault(year,{})[metric]=abs(val) if metric=="capex" else val
             history[year]["source"]={**base_source,"taxonomy":tax,"tag":tag,"period_end":x.get("end"),"form":x.get("form")}
     hist=[]
     for year in sorted(history,reverse=True)[:10]:
-        z=history[year]; z["year"]=year; z["fcf"]=(z.get("cfo")-z.get("capex")) if z.get("cfo") is not None and z.get("capex") is not None else None; hist.append(z)
+        z=history[year]; z["year"]=year; z["fcf"]=(z.get("cfo")-z.get("capex")) if z.get("cfo") is not None and z.get("capex") is not None else None
+        z["ebitda"]=(z.get("operating_income")+z.get("da")) if z.get("operating_income") is not None and z.get("da") is not None else None
+        z["gross_margin"]=(z.get("gross_profit")/z.get("revenue")) if z.get("gross_profit") is not None and z.get("revenue") else None
+        z["operating_margin"]=(z.get("operating_income")/z.get("revenue")) if z.get("operating_income") is not None and z.get("revenue") else None
+        z["net_margin"]=(z.get("net_income")/z.get("revenue")) if z.get("net_income") is not None and z.get("revenue") else None
+        z["ocf_margin"]=(z.get("cfo")/z.get("revenue")) if z.get("cfo") is not None and z.get("revenue") else None
+        z["fcf_margin"]=(z.get("fcf")/z.get("revenue")) if z.get("fcf") is not None and z.get("revenue") else None
+        hist.append(z)
 
     # LTM from the four latest fiscal quarters, not from an arbitrary 90-day fact.
     ltmq=quarterly[-4:] if len(quarterly)>=4 else []
@@ -520,12 +551,44 @@ def build_company(symbol):
     for name,v in ratios.items(): audit.append({"id":f"ratio:{name}","metric":name,"value":v.get("value"),"formula":v.get("method"),"source_name":v.get("source_name"),"filing_url":v.get("filing_url"),"retrieved_at":v.get("retrieved_at")})
 
     return {"company":{"ticker":symbol.upper(),"name":sub.get("name"),"cik":cik,"exchange":sub.get("exchanges",[None])[0] if sub.get("exchanges") else None,"jurisdiction":sub.get("stateOfIncorporation"),"form_family":"SEC/US","taxonomy":"US-GAAP / XBRL"},
-            "filings":filings,"facts":facts_rows,"metrics":{k:(v|{"kind":"money"}) for k,v in metrics.items()},"ratios":ratios,"history":hist,"quarterly":quarterly,"investor":investor,"ltm":ltm,"signals":signals,"market":twelve_quote(symbol),
+            "filings":filings,"facts":facts_rows,"backlog":extract_backlog(facts),"metrics":{k:(v|{"kind":"money"}) for k,v in metrics.items()},"ratios":ratios,"history":hist,"quarterly":quarterly,"investor":investor,"ltm":ltm,"signals":signals,"market":twelve_quote(symbol),
             "quality":{"score":quality,"required":required},"score":{"total":total,"components":components,"interpretation":"Score partiel : ne pas interpréter comme une recommandation tant que qualitative, peers et valorisation ne sont pas documentés."},"audit":audit}
 
 @APP.get("/")
 def home():
     return FileResponse(os.path.join(os.path.dirname(__file__), "index.html"))
+
+
+GOOGLE_SHEET_ID=os.getenv("GOOGLE_SHEET_ID","").strip()
+GOOGLE_SHEET_RANGE=os.getenv("GOOGLE_SHEET_RANGE","Prévisions!A:Z").strip()
+GOOGLE_SERVICE_ACCOUNT_JSON=os.getenv("GOOGLE_SERVICE_ACCOUNT_JSON","").strip()
+
+@APP.get("/api/forecasts")
+def forecasts(symbol: Optional[str]=None):
+    """Read-only private Google Sheet connection using a service account stored in Render env vars."""
+    if not (GOOGLE_SHEET_ID and GOOGLE_SERVICE_ACCOUNT_JSON):
+        return {"available":False,"reason":"Configurer GOOGLE_SHEET_ID et GOOGLE_SERVICE_ACCOUNT_JSON dans Render.","rows":[]}
+    try:
+        from google.oauth2.service_account import Credentials
+        creds_info=json.loads(GOOGLE_SERVICE_ACCOUNT_JSON)
+        creds=Credentials.from_service_account_info(creds_info,scopes=["https://www.googleapis.com/auth/spreadsheets.readonly"])
+        creds.refresh(GoogleRequest())
+        rng=urllib.parse.quote(GOOGLE_SHEET_RANGE,safe="!:$")
+        url=f"https://sheets.googleapis.com/v4/spreadsheets/{GOOGLE_SHEET_ID}/values/{rng}"
+        r=requests.get(url,params={"valueRenderOption":"UNFORMATTED_VALUE"},headers={"Authorization":f"Bearer {creds.token}"},timeout=20)
+        r.raise_for_status(); values=r.json().get("values",[])
+        if not values:return {"available":True,"rows":[],"headers":[],"reason":"Feuille vide."}
+        headers=[str(h).strip() for h in values[0]]
+        rows=[]
+        for raw in values[1:]:
+            obj={headers[i]:raw[i] if i<len(raw) else None for i in range(len(headers))}
+            norm={re.sub(r"[^a-z0-9]","",k.lower()):v for k,v in obj.items()}
+            ticker=str(norm.get("ticker") or norm.get("symbol") or "").upper().strip()
+            if symbol and ticker!=symbol.upper():continue
+            rows.append(obj)
+        return {"available":True,"headers":headers,"rows":rows,"count":len(rows),"range":GOOGLE_SHEET_RANGE,"source":"Google Sheets API","read_only":True}
+    except Exception as e:
+        return {"available":False,"reason":str(e),"rows":[]}
 
 @APP.get("/health")
 def health():
