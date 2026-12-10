@@ -11,7 +11,7 @@ It resolves ticker -> CIK -> submissions -> recent filings -> companyfacts -> no
 No market-data or consensus estimates are fabricated here.
 """
 
-import os, re, math, json, urllib.parse
+import os, re, math, json
 try:
     from dotenv import load_dotenv
     load_dotenv()
@@ -20,11 +20,12 @@ except ImportError:
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 import requests
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse
+from io import BytesIO
+from fastapi import FastAPI, HTTPException, UploadFile, File
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 
-APP = FastAPI(title="Equity Intelligence SEC Engine", version="0.3")
+APP = FastAPI(title="Equity Intelligence SEC Engine", version="0.4")
 app = APP
 APP.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
@@ -49,7 +50,9 @@ STANDARD_TAGS = {
     "equity":["StockholdersEquity","StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest"],
     "current_debt":["ShortTermBorrowings","LongTermDebtCurrent","LongTermDebtAndFinanceLeaseObligationsCurrent"],
     "noncurrent_debt":["LongTermDebtNoncurrent","LongTermDebtAndFinanceLeaseObligationsNoncurrent"],
-    "da":["DepreciationDepletionAndAmortization","DepreciationDepletionAndAmortizationPropertyPlantAndEquipment"]
+    "da":["DepreciationDepletionAndAmortization","DepreciationDepletionAndAmortizationPropertyPlantAndEquipment"],
+    "rpo":["RevenueRemainingPerformanceObligation"],
+    "rpo_current":["RevenueRemainingPerformanceObligationExpectedToBeRecognizedInNextTwelveMonths"]
 }
 
 def sec_get(url):
@@ -282,7 +285,7 @@ def _quarterly_metric(facts, metric):
     return out
 
 def build_quarterly(facts):
-    metrics=["revenue","gross_profit","operating_income","net_income","cfo","capex"]
+    metrics=["revenue","gross_profit","operating_income","net_income","cfo","capex","da"]
     by_metric={m:_quarterly_metric(facts,m) for m in metrics}
     keys={}
     for m,rows in by_metric.items():
@@ -308,7 +311,7 @@ def build_quarterly(facts):
         if r.get("fcf") is not None and r.get("revenue"):
             r["fcf_margin"]=r["fcf"]/r["revenue"]
         if r.get("cfo") is not None and r.get("revenue"):
-            r["ocf_margin"]=r["cfo"]/r["revenue"]
+            r["cfo_margin"]=r["cfo"]/r["revenue"]
         if r.get("fcf") is not None and r.get("net_income") not in (None,0):
             r["fcf_conversion"]=r["fcf"]/r["net_income"]
         if i>0 and rows[i-1].get("revenue") not in (None,0):
@@ -380,26 +383,23 @@ def twelve_quote(symbol):
     except Exception as e:
         return {"available":False,"provider":"Twelve Data","reason":str(e)}
 
-def extract_backlog(facts):
-    """Best-effort RPO/backlog facts. Companyfacts may omit dimensioned/custom facts."""
-    found=[]
-    for tax, group in facts.get("facts",{}).items():
-        for tag, meta in group.items():
-            low=tag.lower()
-            if not any(k in low for k in ("remainingperformanceobligation", "backlog", "remainingperformance")):
-                continue
-            for unit, arr in meta.get("units",{}).items():
-                for x in arr:
-                    if x.get("form") not in ("10-K","10-Q","20-F","40-F"): continue
-                    val=to_float(x.get("val"))
-                    if val is None or not x.get("end"): continue
-                    found.append({"value":val,"unit":unit,"taxonomy":tax,"tag":tag,"period_end":x.get("end"),"filed":x.get("filed"),"form":x.get("form"),"fy":x.get("fy"),"fp":x.get("fp"),"source":"SEC companyfacts"})
-    # Keep one latest observation per concept/unit/period; preserve distinct RPO tags.
-    best={}
-    for x in found:
-        k=(x["taxonomy"],x["tag"],x["unit"],x["period_end"])
-        if k not in best or (x.get("filed") or "")>(best[k].get("filed") or ""): best[k]=x
-    return sorted(best.values(),key=lambda z:(z.get("period_end") or "",z.get("tag") or ""),reverse=True)[:30]
+
+def instant_metric_history(facts, metric):
+    rows={}
+    for tax,tag,meta in find_concepts(facts,metric):
+        units=meta.get("units",{})
+        unit="USD" if "USD" in units else next(iter(units),None)
+        if not unit: continue
+        for x in units.get(unit,[]):
+            if x.get("form") not in ("10-K","10-Q","20-F","40-F"): continue
+            if not x.get("end"): continue
+            v=to_float(x.get("val"))
+            if v is None: continue
+            key=x["end"]
+            old=rows.get(key)
+            if old is None or (x.get("filed","") or "")>(old.get("filed","") or ""):
+                rows[key]={"period_end":key,"value":v,"taxonomy":tax,"tag":tag,"form":x.get("form"),"filed":x.get("filed"),"unit":unit}
+    return sorted(rows.values(),key=lambda z:z["period_end"])
 
 def build_company(symbol):
     tickers=sec_get(TICKER_URL)
@@ -473,20 +473,23 @@ def build_company(symbol):
             history[year]["source"]={**base_source,"taxonomy":tax,"tag":tag,"period_end":x.get("end"),"form":x.get("form")}
     hist=[]
     for year in sorted(history,reverse=True)[:10]:
-        z=history[year]; z["year"]=year; z["fcf"]=(z.get("cfo")-z.get("capex")) if z.get("cfo") is not None and z.get("capex") is not None else None
-        z["ebitda"]=(z.get("operating_income")+z.get("da")) if z.get("operating_income") is not None and z.get("da") is not None else None
-        z["gross_margin"]=(z.get("gross_profit")/z.get("revenue")) if z.get("gross_profit") is not None and z.get("revenue") else None
-        z["operating_margin"]=(z.get("operating_income")/z.get("revenue")) if z.get("operating_income") is not None and z.get("revenue") else None
-        z["net_margin"]=(z.get("net_income")/z.get("revenue")) if z.get("net_income") is not None and z.get("revenue") else None
-        z["ocf_margin"]=(z.get("cfo")/z.get("revenue")) if z.get("cfo") is not None and z.get("revenue") else None
-        z["fcf_margin"]=(z.get("fcf")/z.get("revenue")) if z.get("fcf") is not None and z.get("revenue") else None
-        hist.append(z)
+        z=history[year]; z["year"]=year; z["fcf"]=(z.get("cfo")-z.get("capex")) if z.get("cfo") is not None and z.get("capex") is not None else None; hist.append(z)
+    for i,z in enumerate(hist):
+        rev=z.get("revenue")
+        if rev:
+            z["gross_margin"]=z["gross_profit"]/rev if z.get("gross_profit") is not None else None
+            z["operating_margin"]=z["operating_income"]/rev if z.get("operating_income") is not None else None
+            z["net_margin"]=z["net_income"]/rev if z.get("net_income") is not None else None
+            z["fcf_margin"]=z["fcf"]/rev if z.get("fcf") is not None else None
+            z["cfo_margin"]=z["cfo"]/rev if z.get("cfo") is not None else None
+        if i+1<len(hist) and hist[i+1].get("revenue") not in (None,0) and rev is not None:
+            z["revenue_yoy"]=rev/hist[i+1]["revenue"]-1
 
     # LTM from the four latest fiscal quarters, not from an arbitrary 90-day fact.
     ltmq=quarterly[-4:] if len(quarterly)>=4 else []
     ltm={}
     if len(ltmq)==4:
-        for k in ["revenue","gross_profit","operating_income","net_income","cfo","capex","fcf"]:
+        for k in ["revenue","gross_profit","operating_income","net_income","cfo","capex","da","fcf"]:
             vals=[q.get(k) for q in ltmq]
             if all(v is not None for v in vals): ltm[k]=sum(vals)
         if ltm.get("revenue"):
@@ -495,6 +498,8 @@ def build_company(symbol):
             ltm["net_margin"]=ltm.get("net_income",0)/ltm["revenue"] if ltm.get("net_income") is not None else None
             ltm["fcf_margin"]=ltm.get("fcf",0)/ltm["revenue"] if ltm.get("fcf") is not None else None
         if ltm.get("fcf") is not None and ltm.get("net_income") not in (None,0): ltm["fcf_conversion"]=ltm["fcf"]/ltm["net_income"]
+    if ltm.get("operating_income") is not None and ltm.get("da") is not None:
+        ltm["ebitda"]=ltm["operating_income"]+ltm["da"]
 
     # Diluted shares: use latest quarterly weighted average as a denominator only; do not subtract.
     share_candidates=_quarterly_shares(facts)
@@ -513,9 +518,37 @@ def build_company(symbol):
         annual_eps=(ltm.get("net_income")/avg_shares) if ltm.get("net_income") is not None and avg_shares else None
     investor={"quarterly_count":len(quarterly),"latest_period":quarterly[-1].get("period_end") if quarterly else None,
               "revenue_ltm":ltm.get("revenue"),"operating_income_ltm":ltm.get("operating_income"),"fcf_ltm":ltm.get("fcf"),"ocf_ltm":ltm.get("cfo"),
-              "ebitda_ltm":None,"annual_eps":annual_eps,"diluted_shares":diluted_shares,
+              "ebitda_ltm":ltm.get("ebitda"),"annual_eps":annual_eps,"diluted_shares":diluted_shares,
               "fcf_per_share":(ltm.get("fcf")/diluted_shares if ltm.get("fcf") is not None and diluted_shares else None),
               "ocf_per_share":(ltm.get("cfo")/diluted_shares if ltm.get("cfo") is not None and diluted_shares else None)}
+
+
+    # RPO is a disclosed remaining-performance-obligation measure, not a universal backlog.
+    rpo_history=instant_metric_history(facts,"rpo")
+    rpo_current_history=instant_metric_history(facts,"rpo_current")
+    backlog={"rpo":rpo_history[-1] if rpo_history else None,
+             "current_rpo":rpo_current_history[-1] if rpo_current_history else None,
+             "history":rpo_history[-12:],"current_history":rpo_current_history[-12:],
+             "definition":"RPO / obligations de performance restantes publiées en XBRL. Ce n'est pas nécessairement le backlog commercial total."}
+
+    market=twelve_quote(symbol)
+    if market.get("available") and market.get("price") is not None:
+        price=market["price"]
+        eps=annual_eps
+        fcfps=investor.get("fcf_per_share")
+        ocfps=investor.get("ocf_per_share")
+        market["pe_ltm"]=price/eps if eps is not None and eps>0 else None
+        market["p_fcf"]=price/fcfps if fcfps is not None and fcfps>0 else None
+        market["p_ocf"]=price/ocfps if ocfps is not None and ocfps>0 else None
+        if diluted_shares:
+            market["market_cap_estimated"]=price*diluted_shares
+        debt=(m("current_debt") or 0)+(m("noncurrent_debt") or 0)
+        cash_value=m("cash")
+        ev=(market.get("market_cap_estimated")+debt-cash_value) if market.get("market_cap_estimated") is not None and cash_value is not None else None
+        market["enterprise_value_estimated"]=ev
+        ebitda=investor.get("ebitda_ltm")
+        market["ev_ebitda"]=ev/ebitda if ev is not None and ebitda not in (None,0) else None
+        market["valuation_method"]="Cours Twelve Data × actions diluées SEC ; dette et trésorerie SEC. Capitalisation/EV estimées à partir des données disponibles."
 
     # Inflection signal uses comparable YoY quarters and requires several corroborating metrics.
     inf={"label":"Neutre / mixte","reason":"Pas assez de séries comparables pour confirmer une inflexion."}
@@ -551,48 +584,156 @@ def build_company(symbol):
     for name,v in ratios.items(): audit.append({"id":f"ratio:{name}","metric":name,"value":v.get("value"),"formula":v.get("method"),"source_name":v.get("source_name"),"filing_url":v.get("filing_url"),"retrieved_at":v.get("retrieved_at")})
 
     return {"company":{"ticker":symbol.upper(),"name":sub.get("name"),"cik":cik,"exchange":sub.get("exchanges",[None])[0] if sub.get("exchanges") else None,"jurisdiction":sub.get("stateOfIncorporation"),"form_family":"SEC/US","taxonomy":"US-GAAP / XBRL"},
-            "filings":filings,"facts":facts_rows,"backlog":extract_backlog(facts),"metrics":{k:(v|{"kind":"money"}) for k,v in metrics.items()},"ratios":ratios,"history":hist,"quarterly":quarterly,"investor":investor,"ltm":ltm,"signals":signals,"market":twelve_quote(symbol),
+            "filings":filings,"facts":facts_rows,"metrics":{k:(v|{"kind":"money"}) for k,v in metrics.items()},"ratios":ratios,"history":hist,"quarterly":quarterly,"investor":investor,"ltm":ltm,"signals":signals,"market":market,"backlog":backlog,
             "quality":{"score":quality,"required":required},"score":{"total":total,"components":components,"interpretation":"Score partiel : ne pas interpréter comme une recommandation tant que qualitative, peers et valorisation ne sont pas documentés."},"audit":audit}
+
+
+def _num_cell(value):
+    """Parse numeric cells and human-entered strings such as '2,61 B' or '666 M'."""
+    if value is None or isinstance(value, bool):
+        return None, None
+    if isinstance(value, (int, float)):
+        return float(value), None
+    if not isinstance(value, str):
+        return None, None
+    raw=value.strip()
+    if not raw:
+        return None, None
+    if raw.startswith("="):
+        m=re.search(r",\s*(-?\d+(?:\.\d+)?)\s*\)\s*$", raw)
+        return (float(m.group(1)), None) if m else (None, None)
+    pct=raw.endswith("%")
+    raw=raw.replace("%","").replace("\u00a0"," ").strip()
+    suffix=None
+    m=re.search(r"\s*(B|Bn|Md|Milliard|M|Mn|Million)\s*$",raw,re.I)
+    if m:
+        suffix=m.group(1).lower()
+        raw=raw[:m.start()].strip()
+    raw=raw.replace(" ","")
+    if "," in raw and "." in raw:
+        if raw.rfind(",")>raw.rfind("."): raw=raw.replace(".","").replace(",",".")
+        else: raw=raw.replace(",","")
+    elif "," in raw: raw=raw.replace(",",".")
+    try:
+        v=float(raw)
+        if pct: v/=100
+        return v,suffix
+    except Exception:
+        return None,suffix
+
+def _formula_ticker(cell_value):
+    if not isinstance(cell_value,str): return None
+    m=re.search(r'GOOGLEFINANCE\(\s*""([^"]+)""',cell_value,re.I)
+    return m.group(1).strip().upper() if m else None
+
+def _row_label(ws,row):
+    return str(ws.cell(row,2).value or "").strip().lower()
+
+def _money_billions(value, suffix, label, revenue_b=None):
+    if value is None: return None
+    if suffix in ("m","mn","million"): return value/1000.0
+    if suffix in ("b","bn","md","milliard"): return value
+    if "milliard" in label or "billion" in label: return value
+    if "revenue" in label: return value
+    if revenue_b and abs(value)>max(10.0,revenue_b*10): return value/1000.0
+    return value
+
+def parse_forecast_workbook(file_bytes, filename):
+    try:
+        import openpyxl
+        wb=openpyxl.load_workbook(BytesIO(file_bytes),data_only=False,read_only=False)
+    except Exception as e:
+        raise HTTPException(400,f"Fichier Excel illisible : {e}")
+    companies={}
+    skipped=[]
+    for ws in wb.worksheets:
+        if str(ws["B11"].value or "").strip().lower() not in ("years","year","années","annees"):
+            continue
+        ticker=_formula_ticker(ws["C5"].value)
+        if not ticker:
+            skipped.append(ws.title); continue
+        years=[]
+        for c in range(3,10):
+            y,_=_num_cell(ws.cell(11,c).value)
+            if y is not None: years.append((c,int(y)))
+        if not years: continue
+        revenue_label=_row_label(ws,12)
+        revenue_b={}
+        for c,y in years:
+            v,suffix=_num_cell(ws.cell(12,c).value)
+            revenue_b[y]=_money_billions(v,suffix,revenue_label) if v is not None else None
+        forecasts=[]
+        for idx,(c,y) in enumerate(years):
+            rv=revenue_b.get(y)
+            def rawrow(r): return _num_cell(ws.cell(r,c).value)[0]
+            rev_growth=rawrow(13)
+            if rev_growth is None and idx>0:
+                prior=revenue_b.get(years[idx-1][1])
+                if prior not in (None,0) and rv is not None: rev_growth=rv/prior-1
+            metric15_label=_row_label(ws,15)
+            raw_15,suf15=_num_cell(ws.cell(15,c).value)
+            metric15=_money_billions(raw_15,suf15,metric15_label,rv) if raw_15 is not None else None
+            eps=rawrow(20); pe_low=rawrow(21); pe_high=rawrow(22); cfps=rawrow(23)
+            ni_margin=rawrow(18); fcf_margin=rawrow(19); ebit_margin=rawrow(14)
+            # Some margin cells were entered as 25 (General format) rather than 0.25 (percentage format).
+            def norm_margin(v):
+                return (v/100.0 if v is not None and abs(v)>1 else v)
+            ni_margin=norm_margin(ni_margin); fcf_margin=norm_margin(fcf_margin); ebit_margin=norm_margin(ebit_margin)
+            eps_growth=None
+            if idx>0:
+                prev_eps=forecasts[-1].get("eps")
+                if eps is not None and prev_eps not in (None,0): eps_growth=eps/prev_eps-1
+            forecasts.append({
+                "year":y,"revenue_bn":rv,"revenue_growth":rev_growth,
+                "profit_metric_label":ws.cell(15,2).value or "EBIT/EBITDA",
+                "profit_metric_bn":metric15,"profit_margin":ebit_margin,
+                "net_income_margin":ni_margin,"fcf_margin":fcf_margin,
+                "eps":eps,"eps_growth":eps_growth,"pe_low":pe_low,"pe_high":pe_high,
+                "cash_flow_per_share":cfps,
+                "share_price_low_eps":eps*pe_low if eps is not None and pe_low is not None else None,
+                "share_price_high_eps":eps*pe_high if eps is not None and pe_high is not None else None,
+                "share_price_low_cashflow":cfps*pe_low if cfps is not None and pe_low is not None else None,
+                "share_price_high_cashflow":cfps*pe_high if cfps is not None and pe_high is not None else None
+            })
+        target,_=_num_cell(ws["C4"].value)
+        company_name=ws["C1"].value or ws.title
+        actuals=[]
+        for c in range(6,10):
+            yr,_=_num_cell(ws.cell(4,c).value)
+            if yr is not None:
+                actuals.append({"year":int(yr),"price":_num_cell(ws.cell(5,c).value)[0],
+                    "pe":_num_cell(ws.cell(6,c).value)[0],"market_cap":_num_cell(ws.cell(7,c).value)[0],
+                    "eps":_num_cell(ws.cell(8,c).value)[0]})
+        companies[ticker]={"ticker":ticker,"name":str(company_name),"sheet":ws.title,"target_price":target,
+            "target_label":ws["B4"].value,"price_label":ws["B5"].value,
+            "profit_metric_label":ws["B15"].value,"revenue_label":ws["B12"].value,
+            "forecasts":forecasts,"actuals":actuals,
+            "source":{"type":"user_workbook","filename":filename,"sheet":ws.title,
+                      "imported_at":datetime.now(timezone.utc).isoformat()}}
+    if not companies:
+        raise HTTPException(400,"Aucun onglet société reconnu. Attendu : B11='Years' et un ticker GoogleFinance en C5.")
+    return {"ok":True,"filename":filename,"companies":companies,"company_count":len(companies),
+        "skipped_sheets":skipped,
+        "storage":"Le fichier n'est pas conservé sur le serveur ; le navigateur conserve les prévisions importées localement."}
+
+@APP.post("/api/forecasts/import")
+async def import_forecasts(file: UploadFile = File(...)):
+    filename=file.filename or "forecast.xlsx"
+    if not filename.lower().endswith((".xlsx",".xlsm")):
+        raise HTTPException(400,"Format attendu : .xlsx ou .xlsm")
+    data=await file.read()
+    if len(data)>15*1024*1024:
+        raise HTTPException(413,"Fichier trop volumineux (maximum 15 Mo).")
+    return parse_forecast_workbook(data,filename)
+
 
 @APP.get("/")
 def home():
     return FileResponse(os.path.join(os.path.dirname(__file__), "index.html"))
 
-
-GOOGLE_SHEET_ID=os.getenv("GOOGLE_SHEET_ID","").strip()
-GOOGLE_SHEET_RANGE=os.getenv("GOOGLE_SHEET_RANGE","Prévisions!A:Z").strip()
-GOOGLE_SERVICE_ACCOUNT_JSON=os.getenv("GOOGLE_SERVICE_ACCOUNT_JSON","").strip()
-
-@APP.get("/api/forecasts")
-def forecasts(symbol: Optional[str]=None):
-    """Read-only private Google Sheet connection using a service account stored in Render env vars."""
-    if not (GOOGLE_SHEET_ID and GOOGLE_SERVICE_ACCOUNT_JSON):
-        return {"available":False,"reason":"Configurer GOOGLE_SHEET_ID et GOOGLE_SERVICE_ACCOUNT_JSON dans Render.","rows":[]}
-    try:
-        from google.oauth2.service_account import Credentials
-        creds_info=json.loads(GOOGLE_SERVICE_ACCOUNT_JSON)
-        creds=Credentials.from_service_account_info(creds_info,scopes=["https://www.googleapis.com/auth/spreadsheets.readonly"])
-        creds.refresh(GoogleRequest())
-        rng=urllib.parse.quote(GOOGLE_SHEET_RANGE,safe="!:$")
-        url=f"https://sheets.googleapis.com/v4/spreadsheets/{GOOGLE_SHEET_ID}/values/{rng}"
-        r=requests.get(url,params={"valueRenderOption":"UNFORMATTED_VALUE"},headers={"Authorization":f"Bearer {creds.token}"},timeout=20)
-        r.raise_for_status(); values=r.json().get("values",[])
-        if not values:return {"available":True,"rows":[],"headers":[],"reason":"Feuille vide."}
-        headers=[str(h).strip() for h in values[0]]
-        rows=[]
-        for raw in values[1:]:
-            obj={headers[i]:raw[i] if i<len(raw) else None for i in range(len(headers))}
-            norm={re.sub(r"[^a-z0-9]","",k.lower()):v for k,v in obj.items()}
-            ticker=str(norm.get("ticker") or norm.get("symbol") or "").upper().strip()
-            if symbol and ticker!=symbol.upper():continue
-            rows.append(obj)
-        return {"available":True,"headers":headers,"rows":rows,"count":len(rows),"range":GOOGLE_SHEET_RANGE,"source":"Google Sheets API","read_only":True}
-    except Exception as e:
-        return {"available":False,"reason":str(e),"rows":[]}
-
 @APP.get("/health")
 def health():
-    return {"ok":True,"service":"Equity Intelligence SEC Engine","sec_user_agent_configured":bool(UA and "@" in UA),"retrieved_at":datetime.now(timezone.utc).isoformat()}
+    return {"ok":True,"service":"Equity Intelligence SEC Engine","version":"0.4","sec_user_agent_configured":bool(UA and "@" in UA),"twelve_data_configured":bool(TWELVEDATA_API_KEY),"forecast_import":"xlsx","retrieved_at":datetime.now(timezone.utc).isoformat()}
 
 @APP.get("/health/sec")
 def health_sec():

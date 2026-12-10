@@ -2,4 +2,5 @@ fastapi
 uvicorn[standard]
 requests
 python-dotenv
-google-auth
+python-multipart
+openpyxl
