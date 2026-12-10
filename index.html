@@ -375,7 +375,7 @@ function renderBacklog(){
  document.getElementById("backlogCurrentRpo").textContent=c?fmt(c.value,"money"):"Non publié / non standardisé";
  document.getElementById("backlogCurrentRpoDate").textContent=c?`${c.period_end} · ${c.tag}`:"Aucun fact RPO à 12 mois reconnu.";
  const hist=(b.history||[]).map(x=>`<tr><td>${esc(x.period_end)}</td><td>${fmt(x.value,"money")}</td><td>${esc(x.tag)}</td><td>${esc(x.form)}</td></tr>`);
- document.getElementById("backlogHistory").innerHTML=hist.length?renderTable(["Date de situation","RPO","Concept XBRL","Formulaire"],hist.reverse()):'<div class="empty">Pas d’historique RPO standard disponible. Le backlog peut être publié uniquement dans les commentaires de gestion ou dans un tag XBRL spécifique à l'entreprise.</div>';
+ document.getElementById("backlogHistory").innerHTML=hist.length?renderTable(["Date de situation","RPO","Concept XBRL","Formulaire"],hist.reverse()):'<div class="empty">Pas d’historique RPO standard disponible. Le backlog peut être publié uniquement dans les commentaires de gestion ou dans un tag XBRL spécifique à l\'entreprise.</div>';
  document.getElementById("backlogDefinition").textContent=b.definition||"";
 }
 
