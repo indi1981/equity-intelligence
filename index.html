@@ -4,7 +4,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Equity Intelligence — Investor Intelligence V6</title>
+<title>Equity Intelligence — Investor Intelligence V10</title>
 <style>
 :root{--bg:#08101f;--panel:#111a2e;--panel2:#18233a;--line:#2a3854;--txt:#edf3ff;--muted:#98a7c2;--blue:#70a9ff;--green:#52d39d;--red:#ff7180;--amber:#f5c75b}
 *{box-sizing:border-box}body{margin:0;background:linear-gradient(180deg,#070c17,#0c1426);color:var(--txt);font:14px Inter,system-ui,-apple-system,Segoe UI,Roboto,Arial}
@@ -37,6 +37,7 @@ main{padding:22px;max-width:1600px;width:100%;margin:auto}.toolbar{display:flex;
     <button data-tab="audit">12 · Traçabilité</button>
     <button data-tab="kpi">13 · KPI 5 ans & Backlog</button>
     <button data-tab="forecasts">14 · Prévisions CTO</button>
+    <button data-tab="valuation">15 · Valorisation historique</button>
   </div>
   <div style="margin-top:26px" class="legend">
     <b>Règle :</b> un chiffre financier n'entre dans le modèle que s'il possède un identifiant de source, une période, une unité, une définition et le lien vers le document primaire quand celui-ci est disponible.
@@ -205,6 +206,42 @@ main{padding:22px;max-width:1600px;width:100%;margin:auto}.toolbar{display:flex;
     <div class="section card"><h3>Vue d'ensemble des sociétés importées</h3><div id="forecastCompaniesTable"></div></div>
   </section>
 
+
+  <section id="tab-valuation" class="tab hide">
+    <div class="section card">
+      <h2>Valorisation historique quotidienne</h2>
+      <p class="small">Multiples recalculés chaque séance à partir du cours Twelve Data et des derniers chiffres SEC effectivement publiés à cette date. Aucun consensus futur n'est réinjecté dans le passé.</p>
+      <div class="toolbar" style="align-items:center;flex-wrap:wrap">
+        <label class="small" for="valuationMetric">Multiple</label>
+        <select id="valuationMetric" class="inp" onchange="renderValuationHistory()">
+          <option value="p_fcf">P/FCF</option><option value="p_ocf">P/OCF</option><option value="p_e">P/E</option><option value="ev_ebit">EV/EBIT</option>
+        </select>
+        <button class="btn primary" id="valPeriod1y" onclick="setValuationPeriod('1y')">1 an</button>
+        <button class="btn" id="valPeriod5y" onclick="setValuationPeriod('5y')">5 ans</button>
+        <button class="btn" id="valPeriod10y" onclick="setValuationPeriod('10y')">10 ans</button>
+        <button class="btn" id="valPeriod15y" onclick="setValuationPeriod('15y')">15 ans</button>
+        <button class="btn" onclick="loadValuationHistory(true)">↻ Actualiser l'historique</button>
+      </div>
+      <div id="valuationStatus" class="note">L'historique sera chargé après l'analyse d'un ticker.</div>
+      <div id="valuationChart" style="margin-top:12px;min-height:280px"></div>
+      <div class="grid c4" style="margin-top:12px">
+        <div class="card"><div class="label">Multiple actuel</div><div class="k" id="valCurrent">—</div></div>
+        <div class="card"><div class="label">Médiane historique</div><div class="k" id="valMedian">—</div></div>
+        <div class="card"><div class="label">Quartile 25 %</div><div class="k" id="valQ1">—</div></div>
+        <div class="card"><div class="label">Quartile 75 %</div><div class="k" id="valQ3">—</div></div>
+      </div>
+    </div>
+    <div class="section card">
+      <h3>Prévisions — P/NTM et PEG</h3>
+      <div class="grid c2">
+        <div class="card"><div class="label">P/NTM indicatif</div><div class="k" id="valPntm">—</div><div class="note" id="valPntmNote">Nécessite un EPS prévisionnel futur dans ton classeur CTO.</div></div>
+        <div class="card"><div class="label">PEG indicatif</div><div class="k" id="valPeg">—</div><div class="note" id="valPegNote">Calculé avec la croissance EPS de l'exercice prévisionnel disponible.</div></div>
+      </div>
+      <p class="small">P/NTM et PEG sont affichés comme indicateurs actuels à partir de tes prévisions personnelles. Leur historique quotidien n'est pas disponible sans archives datées des estimations passées. Un PEG n'est pas calculé si la croissance EPS est nulle ou négative.</p>
+    </div>
+    <div class="section card"><h3>Méthode et limites</h3><div id="valuationMethod" class="small">P/FCF = capitalisation / FCF LTM ; P/OCF = capitalisation / OCF LTM ; P/E = capitalisation / résultat net LTM ; EV/EBIT = (capitalisation + dette - trésorerie) / EBIT LTM. Les valeurs négatives ou insuffisamment documentées sont laissées vides.</div></div>
+  </section>
+
   <section id="tab-ecosystem" class="tab hide">
     <div class="section grid c3">
       <div class="card"><h3>Clients</h3><textarea id="clients" placeholder="Sources à documenter : 10-K/20-F, earnings calls, concentration client, géographies…"></textarea></div>
@@ -261,7 +298,8 @@ main{padding:22px;max-width:1600px;width:100%;margin:auto}.toolbar{display:flex;
 
 <script>
 let API=window.location.origin;
-let state={company:null,filings:[],facts:[],metrics:{},ratios:{},history:[],quarterly:[],investor:{},market:{},audit:[],signals:{}};
+let state={company:null,filings:[],facts:[],metrics:{},ratios:{},history:[],quarterly:[],investor:{},market:{},audit:[],signals:{},valuationHistory:null};
+let valuationPeriod="1y";
 let forecastBook={};
 let forecastFilename="";
 try { forecastBook=JSON.parse(localStorage.getItem("equity-forecast-book-v1")||"{}"); forecastFilename=localStorage.getItem("equity-forecast-filename-v1")||""; } catch(e) { forecastBook={}; }
@@ -285,6 +323,7 @@ async function loadCompany(analyzeNew=false){
     fresh.new_filings=previous ? (fresh.filings||[]).filter(x=>!prevAcc.has(x.accession) && ["10-Q","10-K","20-F","40-F"].includes(x.form)) : [];
     state=fresh; render();
     document.getElementById("engineStatus").textContent="Données SEC chargées";
+    loadValuationHistory(false).catch(e=>{document.getElementById("valuationStatus").textContent="Historique indisponible : "+e.message;});
     localStorage.setItem("equity-engine-v6-"+t,JSON.stringify(state));
     if(analyzeNew){
       const nf=state.new_filings||[];
@@ -308,7 +347,7 @@ function render(){
  document.getElementById("heroROIC").textContent=fmt(r.roic_simplified?.value,"pct");
  let q=state.quality?.score||0;document.getElementById("quality").textContent=q+"%";document.getElementById("qualityBar").style.width=q+"%";document.getElementById("qualityNote").textContent=`${state.audit?.length||0} éléments traçables · ${state.facts?.length||0} facts XBRL`;
  ["s1","s2","s3","s4","s5","s6"].forEach((id,i)=>document.getElementById(id).textContent=[c.cik?"OK":"—",state.filings.length?"OK":"—",state.facts.length?"OK":"—",Object.keys(m).length?"OK":"—",Object.keys(r).length?"OK":"—",state.history.length?"OK":"—"][i]);
- renderFilings();renderFacts();renderMetrics();renderRatios();renderHistory();renderSignals();renderScore();renderAudit();renderOverviewCharts();renderInvestor();renderKpiTrends();renderBacklog();renderForecasts();
+ renderFilings();renderFacts();renderMetrics();renderRatios();renderHistory();renderSignals();renderScore();renderAudit();renderOverviewCharts();renderInvestor();renderKpiTrends();renderBacklog();renderForecasts();renderValuationForecasts();renderValuationHistory();
 }
 function renderFilings(){
  const rows=(state.filings||[]).map(f=>`<tr><td>${esc(f.filing_date)}</td><td>${esc(f.form)}</td><td>${esc(f.period)}</td><td>${renderSource(f)}</td><td class="mono">${esc(f.accession||"")}</td><td>${esc(f.primary_document||"")}</td></tr>`);
@@ -382,7 +421,7 @@ function renderBacklog(){
 function fmtForecastMoney(v){return v==null?"—":new Intl.NumberFormat("fr-FR",{maximumFractionDigits:2}).format(v)+" Md";}
 function forecastPct(v){return v==null?"—":(v*100).toFixed(1)+"%";}
 function forecastCagr(first,last,n){return first>0&&last>0&&n>0?Math.pow(last/first,1/n)-1:null;}
-function selectForecastTicker(t){document.getElementById("forecastTickerSelect").value=t;renderForecasts();}
+function selectForecastTicker(t){document.getElementById("forecastTickerSelect").value=t;renderForecasts();renderValuationForecasts();}
 async function importForecastWorkbook(){
  const f=document.getElementById("forecastFile").files[0]; if(!f){alert("Sélectionne ton fichier CTO Suivi Stock.xlsx.");return;}
  const statusEl=document.getElementById("forecastImportStatus"); statusEl.textContent="Lecture et normalisation du classeur…";
@@ -404,7 +443,7 @@ function clearForecastWorkbook(){
  if(!confirm("Effacer les prévisions importées de ce navigateur ?"))return;
  forecastBook={};forecastFilename="";
  localStorage.removeItem("equity-forecast-book-v1");localStorage.removeItem("equity-forecast-filename-v1");
- renderForecasts();
+ renderForecasts();renderValuationForecasts();renderValuationHistory();
 }
 function renderForecasts(){
  const sel=document.getElementById("forecastTickerSelect");if(!sel)return;
@@ -452,6 +491,7 @@ function renderForecasts(){
   return `<tr><td><b>${x.year}</b></td><td>${fmtForecastMoney(x.revenue_bn)}</td><td>${forecastPct(x.revenue_growth)}</td><td>${x.profit_metric_bn==null?"—":fmtForecastMoney(x.profit_metric_bn)}<div class="small">${esc(x.profit_metric_label||company.profit_metric_label||"")}</div></td><td>${forecastPct(x.profit_margin)}</td><td>${forecastPct(x.net_income_margin)}</td><td>${forecastPct(x.fcf_margin)}</td><td>${fmt(x.eps)}</td><td>${fmt(x.pe_low)} / ${fmt(x.pe_high)}</td><td>${x.share_price_low_eps==null?"—":fmt(x.share_price_low_eps)+" / "+fmt(x.share_price_high_eps)}</td><td>${fwdPe==null?"—":fmt(fwdPe)+"x"}</td><td>${peg==null?"—":fmt(peg)+"x"}</td></tr>`;
  });
  document.getElementById("forecastDetailTable").innerHTML=rows.length?renderTable(["Année","CA","Croissance CA","EBIT / EBITDA","Marge EBIT","Marge nette","Marge FCF","EPS","P/E bas / haut","Cours implicite bas / haut","P/E au cours actuel","PEG indicatif"],rows):'<div class="empty">Aucune ligne de prévision reconnue.</div>';
+ renderValuationForecasts();
 }
 
 function renderHistory(){
@@ -497,6 +537,46 @@ function renderAudit(){
  const rows=(state.audit||[]).map(a=>`<tr class="trace" onclick='showTrace(${JSON.stringify(a).replace(/'/g,"&#39;")})'><td>${esc(a.id)}</td><td>${esc(a.metric||a.kpi||"")}</td><td>${esc(a.value??"")}</td><td>${esc(a.formula||a.method||"")}</td><td>${esc(a.source_name||"")}</td><td>${esc(a.filing_url||"")}</td><td>${esc(a.retrieved_at||"")}</td></tr>`);
  document.getElementById("audit").innerHTML=rows.length?renderTable(["ID","Objet","Valeur","Calcul","Source","URL","Extraction"],rows):'<div class="empty">Aucun passeport de provenance.</div>';
 }
+function setValuationPeriod(p){valuationPeriod=p;["1y","5y","10y","15y"].forEach(x=>{const b=document.getElementById("valPeriod"+x);if(b)b.classList.toggle("primary",x===p);});renderValuationHistory();}
+async function loadValuationHistory(force=false){
+ const ticker=state.company?.ticker;if(!ticker)return;
+ const status=document.getElementById("valuationStatus");if(status)status.textContent="Chargement de l'historique quotidien…";
+ const url=`${API}/api/valuation/history?symbol=${encodeURIComponent(ticker)}${force?"&refresh=true":""}`;
+ const r=await fetch(url);if(!r.ok)throw new Error((await r.text()).slice(0,300));
+ const data=await r.json();if(state.company?.ticker!==ticker)return;
+ state.valuationHistory=data;renderValuationHistory();
+ if(status)status.textContent=`${data.price_points} cours journaliers · ${data.multiple_points} observations de valorisation · cache : ${data.cache||"—"} · dernière mise à jour : ${data.cached_at||"—"}${data.warning?" · avertissement : "+data.warning:""}`;
+}
+function quantile(values,p){if(!values.length)return null;const a=[...values].sort((x,y)=>x-y),pos=(a.length-1)*p,lo=Math.floor(pos),hi=Math.ceil(pos);return a[lo]+(a[hi]-a[lo])*(pos-lo);}
+function renderValuationForecasts(){
+ const ticker=state.company?.ticker,book=forecastBook?.[ticker],price=state.market?.available?state.market.price:null;
+ const future=(book?.forecasts||[]).filter(x=>x.eps>0&&x.year>new Date().getFullYear()).sort((a,b)=>a.year-b.year);
+ const f=future[0],pntm=(price&&f)?price/f.eps:null,peg=(pntm&&f?.eps_growth>0)?pntm/(f.eps_growth*100):null;
+ const a=document.getElementById("valPntm"),b=document.getElementById("valPeg");if(!a||!b)return;
+ a.textContent=pntm!=null?fmt(pntm)+"x":"—";b.textContent=peg!=null?fmt(peg)+"x":"—";
+ document.getElementById("valPntmNote").textContent=f?`Cours actuel / EPS ${f.year} de ton classeur · proxy du forward P/E, pas un consensus NTM daté.`:"Importe ton classeur CTO et vérifie qu'un EPS futur est renseigné.";
+ document.getElementById("valPegNote").textContent=peg!=null?`Croissance EPS ${f.year} : ${fmt(f.eps_growth,"pct")} · formule P/E prévisionnel / croissance en %.`:"PEG non calculable : croissance EPS positive et prévision disponible requises.";
+}
+function renderValuationHistory(){
+ const box=document.getElementById("valuationChart");if(!box)return;
+ const data=state.valuationHistory;if(!data||!Array.isArray(data.points)){box.innerHTML='<div class="empty">Analyse un ticker pour charger les cours historiques.</div>';return;}
+ const key=document.getElementById("valuationMetric")?.value||"p_fcf",labels={p_fcf:"P/FCF",p_ocf:"P/OCF",p_e:"P/E",ev_ebit:"EV/EBIT"};
+ const years={"1y":1,"5y":5,"10y":10,"15y":15}[valuationPeriod]||1,cut=new Date();cut.setFullYear(cut.getFullYear()-years);const start=cut.toISOString().slice(0,10);
+ const rows=data.points.filter(x=>x.date>=start&&x.multiples&&Number.isFinite(x.multiples[key])&&x.multiples[key]>0);
+ const vals=rows.map(x=>x.multiples[key]),current=vals.length?vals[vals.length-1]:null,med=quantile(vals,.5),q1=quantile(vals,.25),q3=quantile(vals,.75);
+ document.getElementById("valCurrent").textContent=current!=null?fmt(current)+"x":"—";document.getElementById("valMedian").textContent=med!=null?fmt(med)+"x":"—";document.getElementById("valQ1").textContent=q1!=null?fmt(q1)+"x":"—";document.getElementById("valQ3").textContent=q3!=null?fmt(q3)+"x":"—";
+ if(!rows.length){box.innerHTML='<div class="empty">Pas assez de données publiées pour calculer ce multiple sur la période choisie. Vérifie le ticker, les actions en circulation et les filings SEC.</div>';return;}
+ const W=1100,H=320,L=62,R=20,T=18,B=42,iw=W-L-R,ih=H-T-B;let min=Math.min(...vals),max=Math.max(...vals);if(max===min){max+=1;min=Math.max(0,min-1);}const pad=(max-min)*.08;min=Math.max(0,min-pad);max+=pad;
+ const x=i=>L+(rows.length===1?iw/2:i*iw/(rows.length-1)),y=v=>T+(max-v)/(max-min)*ih;
+ let svg=`<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="${labels[key]} historique quotidien" style="width:100%;height:auto;overflow:visible">`;
+ for(let i=0;i<=4;i++){const v=min+(max-min)*i/4,yy=y(v);svg+=`<line x1="${L}" x2="${W-R}" y1="${yy}" y2="${yy}" stroke="#34435d" stroke-width="1"/><text x="${L-10}" y="${yy+4}" text-anchor="end" fill="#9aabc5" font-size="12">${v.toFixed(1)}x</text>`;}
+ const pts=rows.map((d,i)=>`${x(i).toFixed(1)},${y(d.multiples[key]).toFixed(1)}`).join(" ");svg+=`<polyline points="${pts}" fill="none" stroke="#70a9ff" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>`;
+ if(med!=null)svg+=`<line x1="${L}" x2="${W-R}" y1="${y(med)}" y2="${y(med)}" stroke="#f5c75b" stroke-dasharray="6 5" stroke-width="1.5"/><text x="${W-R}" y="${y(med)-7}" text-anchor="end" fill="#f5c75b" font-size="11">Médiane ${med.toFixed(1)}x</text>`;
+ [0,Math.floor((rows.length-1)/2),rows.length-1].forEach(i=>{if(i>=0){svg+=`<text x="${x(i)}" y="${H-12}" text-anchor="${i===0?"start":i===rows.length-1?"end":"middle"}" fill="#9aabc5" font-size="12">${rows[i].date}</text>`;}});
+ svg+=`<rect x="${L}" y="${T}" width="${iw}" height="${ih}" fill="transparent" stroke="none"><title>${rows.length} séances. Dernier point ${rows[rows.length-1].date} : ${current?.toFixed(2)}x</title></rect></svg>`;box.innerHTML=svg;
+ document.getElementById("valuationMethod").textContent=`${labels[key]} · ${rows.length} observations quotidiennes. Les ratios sont calculés avec les quatre derniers trimestres publiés à chaque date. ${data.method||""} ${data.limitations?.join(" ")||""}`;
+}
+
 function showTrace(obj){
  const txt=JSON.stringify(obj,null,2);let w=window.open("","trace","width=800,height=700");w.document.write(`<pre style="white-space:pre-wrap;font:13px monospace;padding:20px">${esc(txt)}</pre>`);
 }

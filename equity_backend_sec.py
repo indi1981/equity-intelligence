@@ -363,6 +363,148 @@ def _quarter_eps(facts):
 
 
 TWELVEDATA_API_KEY = os.getenv("TWELVEDATA_API_KEY", "").strip()
+VALUATION_FUNDAMENTALS_CACHE = {}
+
+def build_valuation_fundamentals(facts, quarterly):
+    """Keep the filing date beside each quarterly fact to avoid look-ahead bias."""
+    quarter_rows=[]
+    for q in quarterly:
+        metrics={}
+        for key in ("revenue","net_income","operating_income","cfo","capex"):
+            prov=(q.get("provenance") or {}).get(key) or {}
+            filed=prov.get("filed")
+            value=q.get(key)
+            if filed and value is not None:
+                metrics[key]={"value":abs(value) if key=="capex" else value,"filed":filed}
+        quarter_rows.append({"fy":q.get("fy"),"quarter":q.get("quarter"),"period_end":q.get("period_end"),"metrics":metrics})
+
+    instant={}
+    for key in ("cash","current_debt","noncurrent_debt"):
+        instant[key]=instant_metric_history(facts,key)
+
+    shares=[]
+    for tax in ("dei","us-gaap","ifrs-full"):
+        group=facts.get("facts",{}).get(tax,{})
+        for tag in ("EntityCommonStockSharesOutstanding","CommonStockSharesOutstanding"):
+            meta=group.get(tag)
+            if not meta: continue
+            for unit,arr in meta.get("units",{}).items():
+                if unit!="shares": continue
+                for x in arr:
+                    filed=x.get("filed"); end=x.get("end"); value=to_float(x.get("val"))
+                    if filed and end and value and value>0 and x.get("form") in ("10-K","10-Q","20-F","40-F"):
+                        shares.append({"filed":filed,"period_end":end,"value":value,"tag":tag,"form":x.get("form")})
+    # Keep diluted weighted-average shares as a fallback only when actual shares-outstanding facts are absent at a date.
+    diluted_proxy=[]
+    for x in _quarterly_shares(facts):
+        if x.get("filed") and x.get("end") and x.get("value") and x["value"]>0:
+            diluted_proxy.append({"filed":x["filed"],"period_end":x["end"],"value":x["value"],"tag":x.get("tag"),"form":None,"proxy":True})
+    shares.sort(key=lambda x:(x.get("filed") or "",x.get("period_end") or ""))
+    diluted_proxy.sort(key=lambda x:(x.get("filed") or "",x.get("period_end") or ""))
+    return {"quarters":quarter_rows,"instant":instant,"shares":shares,"shares_proxy":diluted_proxy}
+
+def valuation_latest_asof(rows, date):
+    eligible=[x for x in rows if x.get("filed") and x.get("filed")<=date and x.get("period_end",x.get("end",""))<=date]
+    return max(eligible,key=lambda x:(x.get("period_end",x.get("end","")),x.get("filed","")),default=None)
+
+def calculate_daily_multiples(prices, fundamentals):
+    quarters=fundamentals.get("quarters",[])
+    instant=fundamentals.get("instant",{})
+    shares=fundamentals.get("shares",[])
+    shares_proxy=fundamentals.get("shares_proxy",[])
+    out=[]
+    for p in prices:
+        day=p.get("date"); price=p.get("close")
+        if not day or not price or price<=0: continue
+        # For each fiscal quarter, expose only facts filed by that trading date.
+        available={}
+        for q in quarters:
+            key=(str(q.get("fy")),str(q.get("quarter")))
+            vals={}
+            for metric,item in (q.get("metrics") or {}).items():
+                if item.get("filed") and item["filed"]<=day:
+                    vals[metric]=item.get("value")
+            if vals:
+                available[key]={"period_end":q.get("period_end"),"metrics":vals}
+        ordered=sorted(available.values(),key=lambda x:x.get("period_end") or "")[-4:]
+        ltm={}
+        if len(ordered)==4:
+            for metric in ("revenue","net_income","operating_income","cfo","capex"):
+                vals=[x["metrics"].get(metric) for x in ordered]
+                if all(v is not None for v in vals): ltm[metric]=sum(vals)
+            if ltm.get("cfo") is not None and ltm.get("capex") is not None:
+                ltm["fcf"]=ltm["cfo"]-ltm["capex"]
+
+        sh=valuation_latest_asof(shares,day)
+        if sh is None:
+            sh=valuation_latest_asof(shares_proxy,day)
+        share_count=sh.get("value") if sh else None
+        market_cap=price*share_count if share_count else None
+        bal={}
+        for key,rows in instant.items():
+            item=valuation_latest_asof(rows,day)
+            bal[key]=item.get("value") if item else None
+        debt_parts=[bal.get("current_debt"),bal.get("noncurrent_debt")]
+        debt=sum(v for v in debt_parts if v is not None) if any(v is not None for v in debt_parts) else None
+        cash=bal.get("cash")
+        ev=(market_cap+debt-cash) if market_cap is not None and debt is not None and cash is not None else None
+        row={"date":day,"price":price,"market_cap":market_cap,"ltm":ltm,"share_count":share_count,
+             "share_count_proxy":bool(sh and sh.get("proxy")),"multiples":{
+                 "p_e":market_cap/ltm["net_income"] if market_cap is not None and ltm.get("net_income",0)>0 else None,
+                 "p_fcf":market_cap/ltm["fcf"] if market_cap is not None and ltm.get("fcf",0)>0 else None,
+                 "p_ocf":market_cap/ltm["cfo"] if market_cap is not None and ltm.get("cfo",0)>0 else None,
+                 "ev_ebit":ev/ltm["operating_income"] if ev is not None and ltm.get("operating_income",0)>0 else None
+             }}
+        out.append(row)
+    return out
+
+MARKET_CACHE_DIR=os.getenv("EQUITY_DATA_DIR", "/tmp/equity_intelligence_cache")
+MARKET_CACHE_TTL_SECONDS=int(os.getenv("TWELVEDATA_CACHE_TTL_SECONDS", "72000"))
+
+def _cache_path(symbol):
+    os.makedirs(MARKET_CACHE_DIR,exist_ok=True)
+    safe=re.sub(r"[^A-Z0-9._-]","_",symbol.upper())
+    return os.path.join(MARKET_CACHE_DIR,f"twelve_{safe}_daily.json")
+
+def twelve_daily_history(symbol, force_refresh=False):
+    """One daily time_series request per ticker per cache TTL; never called per chart point."""
+    if not TWELVEDATA_API_KEY:
+        raise HTTPException(503,"TWELVEDATA_API_KEY n'est pas configurée dans Render.")
+    path=_cache_path(symbol)
+    cached=None
+    try:
+        with open(path,"r",encoding="utf-8") as f: cached=json.load(f)
+    except Exception: pass
+    age=(datetime.now(timezone.utc).timestamp()-cached.get("cached_epoch",0)) if cached else None
+    if cached and not force_refresh and age is not None and age<MARKET_CACHE_TTL_SECONDS:
+        return {"prices":cached.get("prices",[]),"cache":"hit","cached_at":cached.get("cached_at"),"api_calls_local":cached.get("api_calls_local",0)}
+
+    url="https://api.twelvedata.com/time_series"
+    params={"symbol":symbol,"interval":"1day","outputsize":5000,"order":"ASC","apikey":TWELVEDATA_API_KEY}
+    try:
+        response=requests.get(url,params=params,timeout=35)
+        response.raise_for_status(); data=response.json()
+        if data.get("status")=="error" or data.get("code") or not isinstance(data.get("values"),list):
+            message=data.get("message") or data.get("code") or "Réponse historique Twelve Data invalide."
+            raise RuntimeError(str(message))
+        prices=[]
+        for x in data["values"]:
+            day=(x.get("datetime") or x.get("date") or "")[:10]
+            close=to_float(x.get("close"))
+            if day and close and close>0: prices.append({"date":day,"close":close})
+        prices.sort(key=lambda x:x["date"])
+        if not prices: raise RuntimeError("Aucun cours journalier retourné pour ce symbole.")
+        now=datetime.now(timezone.utc)
+        calls=(cached.get("api_calls_local",0) if cached else 0)+1
+        payload={"symbol":symbol.upper(),"prices":prices,"cached_at":now.isoformat(),"cached_epoch":now.timestamp(),"api_calls_local":calls}
+        tmp=path+".tmp"
+        with open(tmp,"w",encoding="utf-8") as f: json.dump(payload,f,separators=(",",":"))
+        os.replace(tmp,path)
+        return {"prices":prices,"cache":"miss/refreshed","cached_at":payload["cached_at"],"api_calls_local":calls}
+    except Exception as exc:
+        if cached and cached.get("prices"):
+            return {"prices":cached["prices"],"cache":"stale-fallback","cached_at":cached.get("cached_at"),"warning":str(exc),"api_calls_local":cached.get("api_calls_local",0)}
+        raise HTTPException(502,f"Twelve Data historique indisponible : {exc}")
 
 def twelve_quote(symbol):
     """Optional Twelve Data quote. The API key stays server-side in Render env vars."""
@@ -583,8 +725,10 @@ def build_company(symbol):
         audit.append({"id":f"metric:{name}","metric":name,"value":v.get("value"),"method":v.get("method"),"source_name":v.get("source_name"),"filing_url":v.get("filing_url"),"retrieved_at":v.get("retrieved_at"),"tag":v.get("tag"),"period_end":v.get("period_end"),"unit":v.get("unit")})
     for name,v in ratios.items(): audit.append({"id":f"ratio:{name}","metric":name,"value":v.get("value"),"formula":v.get("method"),"source_name":v.get("source_name"),"filing_url":v.get("filing_url"),"retrieved_at":v.get("retrieved_at")})
 
+    valuation_fundamentals=build_valuation_fundamentals(facts,quarterly)
+    VALUATION_FUNDAMENTALS_CACHE[symbol.upper()]=valuation_fundamentals
     return {"company":{"ticker":symbol.upper(),"name":sub.get("name"),"cik":cik,"exchange":sub.get("exchanges",[None])[0] if sub.get("exchanges") else None,"jurisdiction":sub.get("stateOfIncorporation"),"form_family":"SEC/US","taxonomy":"US-GAAP / XBRL"},
-            "filings":filings,"facts":facts_rows,"metrics":{k:(v|{"kind":"money"}) for k,v in metrics.items()},"ratios":ratios,"history":hist,"quarterly":quarterly,"investor":investor,"ltm":ltm,"signals":signals,"market":market,"backlog":backlog,
+            "filings":filings,"facts":facts_rows,"metrics":{k:(v|{"kind":"money"}) for k,v in metrics.items()},"ratios":ratios,"history":hist,"quarterly":quarterly,"investor":investor,"ltm":ltm,"signals":signals,"market":market,"backlog":backlog,"valuation_fundamentals":valuation_fundamentals,
             "quality":{"score":quality,"required":required},"score":{"total":total,"components":components,"interpretation":"Score partiel : ne pas interpréter comme une recommandation tant que qualitative, peers et valorisation ne sont pas documentés."},"audit":audit}
 
 
@@ -727,13 +871,31 @@ async def import_forecasts(file: UploadFile = File(...)):
     return parse_forecast_workbook(data,filename)
 
 
+@APP.get("/api/valuation/history")
+def valuation_history(symbol:str, refresh:bool=False):
+    symbol=symbol.strip().upper()
+    if not re.fullmatch(r"[A-Z0-9.\-]{1,12}",symbol): raise HTTPException(400,"Invalid symbol")
+    fundamentals=VALUATION_FUNDAMENTALS_CACHE.get(symbol)
+    if fundamentals is None:
+        # Supports direct API calls after a server restart; SEC fundamentals are still primary source.
+        build_company(symbol)
+        fundamentals=VALUATION_FUNDAMENTALS_CACHE.get(symbol)
+    market=twelve_daily_history(symbol,force_refresh=refresh)
+    points=calculate_daily_multiples(market["prices"],fundamentals or {})
+    return {"ticker":symbol,"provider":"Twelve Data","interval":"1day","points":points,
+            "price_points":len(market["prices"]),"multiple_points":len(points),"cache":market.get("cache"),
+            "cached_at":market.get("cached_at"),"api_calls_local":market.get("api_calls_local"),
+            "warning":market.get("warning"),
+            "method":"Cours journalier Twelve Data × capitalisation calculée avec les actions SEC publiées à la date ; multiples sur les 4 derniers trimestres connus à cette date.",
+            "limitations":["Historique limité aux 5 000 observations journalières renvoyées par Twelve Data.","Si les actions ordinaires en circulation ne sont pas publiées, la série peut être incomplète ; les actions diluées moyennes sont alors un proxy.","Les multiples historiques ne sont calculés que si quatre trimestres et les données de bilan nécessaires étaient publiés à la date considérée.","P/NTM et PEG historiques non reconstruits : il faudrait des archives de prévisions datées, non fournies par le classeur actuel."]}
+
 @APP.get("/")
 def home():
     return FileResponse(os.path.join(os.path.dirname(__file__), "index.html"))
 
 @APP.get("/health")
 def health():
-    return {"ok":True,"service":"Equity Intelligence SEC Engine","version":"0.4","sec_user_agent_configured":bool(UA and "@" in UA),"twelve_data_configured":bool(TWELVEDATA_API_KEY),"forecast_import":"xlsx","retrieved_at":datetime.now(timezone.utc).isoformat()}
+    return {"ok":True,"service":"Equity Intelligence SEC Engine","version":"1.0","sec_user_agent_configured":bool(UA and "@" in UA),"twelve_data_configured":bool(TWELVEDATA_API_KEY),"forecast_import":"xlsx","retrieved_at":datetime.now(timezone.utc).isoformat()}
 
 @APP.get("/health/sec")
 def health_sec():
