@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Equity Intelligence — Investor Intelligence V10</title>
+<title>Equity Intelligence — Investor Intelligence V12</title>
 <style>
 :root{--bg:#08101f;--panel:#111a2e;--panel2:#18233a;--line:#2a3854;--txt:#edf3ff;--muted:#98a7c2;--blue:#70a9ff;--green:#52d39d;--red:#ff7180;--amber:#f5c75b}
 *{box-sizing:border-box}body{margin:0;background:linear-gradient(180deg,#070c17,#0c1426);color:var(--txt);font:14px Inter,system-ui,-apple-system,Segoe UI,Roboto,Arial}
@@ -14,12 +14,17 @@ main{padding:22px;max-width:1600px;width:100%;margin:auto}.toolbar{display:flex;
 
 @media(max-width:1000px){.layout{grid-template-columns:1fr}.side{border-right:0;border-bottom:1px solid var(--line)}.nav{display:flex;overflow:auto}.c4{grid-template-columns:repeat(2,1fr)}}@media(max-width:650px){main{padding:12px}.hero,.c2,.c3,.c4,.signal{grid-template-columns:1fr;display:grid}}
 .barValue{font-size:10px;font-weight:700;fill:currentColor;pointer-events:none;}
+main{min-width:0}.side{min-width:0}@media(max-width:1000px){.layout{grid-template-columns:minmax(0,1fr)}.chartgrid,.grid.c2,.grid.c3{grid-template-columns:minmax(0,1fr)!important}}.ctools{display:flex;gap:4px;flex-wrap:wrap;align-items:center;margin:0 0 5px}.ctools button{background:var(--panel2);border:1px solid var(--line);color:var(--txt);border-radius:7px;padding:4px 9px;cursor:pointer}
+.ctip{min-height:30px;margin-top:3px}.chart text{font-size:11px}.chartcard{min-width:0}
+.tablewrap{max-height:70vh}.table th{position:sticky;top:0;z-index:2}.table th,.table td{font-size:.92em}.table td:first-child,.table th:first-child{position:sticky;left:0;background:#0f172a}.table th:first-child{z-index:3}
+.card:fullscreen,.tblock:fullscreen{background:#0c1426;padding:16px;overflow:auto}.tblock:fullscreen .tablewrap{max-height:92vh}
+.subnav{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px}.warn{border:1px solid #6a5623;background:#302815;color:#ffe59a;border-radius:10px;padding:9px 12px;margin-bottom:12px}.warn:empty{display:none}
 </style>
 </head>
 <body>
 <div class="layout">
 <aside class="side">
-  <div class="brand">Equity Intelligence V9 · Financial & Forecast Tracker</div>
+  <div class="brand">Equity Intelligence V12</div>
   <div class="small">Evidence → Metrics → Decision</div>
   <div class="nav">
     <button class="active" data-tab="overview">1 · Synthèse</button>
@@ -68,6 +73,9 @@ main{padding:22px;max-width:1600px;width:100%;margin:auto}.toolbar{display:flex;
     </div>
   </div>
 
+  <div id="warnings" class="warn"></div>
+  <div id="subnav" class="subnav"></div>
+
   <section id="tab-overview" class="tab">
     <div class="grid c4">
       <div class="card"><div class="label">Cours de marché</div><div id="heroPrice" class="k">—</div><div class="note" id="heroPriceNote">Source marché à connecter</div></div>
@@ -75,7 +83,7 @@ main{padding:22px;max-width:1600px;width:100%;margin:auto}.toolbar{display:flex;
       <div class="card"><div class="label">Revenue LTM (12M)</div><div id="heroRevenue" class="k">—</div><div class="note" id="heroRevenueBasis">Twelve Months Ended / LTM 4Q</div></div>
       <div class="card"><div class="label">Operating margin</div><div id="heroOM" class="k">—</div><div class="note">Operating income / revenue</div></div>
       <div class="card"><div class="label">FCF margin</div><div id="heroFCF" class="k">—</div><div class="note">CFO − Capex / revenue</div></div>
-      <div class="card"><div class="label">ROIC</div><div id="heroROIC" class="k">—</div><div class="note">Méthode paramétrable</div></div>
+      <div class="card"><div class="label">ROIC LTM (avant impôt)</div><div id="heroROIC" class="k">—</div><div class="note">Méthode paramétrable</div></div>
     </div>
 
     <div class="section card">
@@ -87,19 +95,8 @@ main{padding:22px;max-width:1600px;width:100%;margin:auto}.toolbar{display:flex;
         <div class="toolbar" style="margin:0">
           <button id="synthAnnualBtn" class="btn primary" onclick="setSynthesisPeriod('annual')">Annuel / LTM (12M)</button>
           <button id="synthQuarterBtn" class="btn" onclick="setSynthesisPeriod('quarterly')">Trimestriel (3M)</button>
-          <select id="synthZoomAxis" class="inp" style="width:auto;padding:8px 10px" onchange="setSynthesisZoomAxis(this.value)">
-            <option value="xy">Zoom : X + Y</option>
-            <option value="x">Zoom : Abscisse (X)</option>
-            <option value="y">Zoom : Ordonnée (Y)</option>
-          </select>
-          <button class="btn" onclick="resetSynthesisZoom()">Reset zoom</button>
         </div>
       </div>
-    </div>
-
-    <div class="section grid c2">
-      <div class="card"><h3>Thèse</h3><textarea id="thesis" placeholder="Ce que le marché sous-estime, pourquoi l'avantage est durable, moteurs de croissance, réinvestissement…"></textarea></div>
-      <div class="card"><h3>Falsificateurs</h3><textarea id="falsifiers" placeholder="Quels indicateurs, s'ils se détériorent, invalident la thèse ?"></textarea></div>
     </div>
 
     <div class="section card"><h3>Pipeline exécuté</h3><div class="signal">
@@ -206,6 +203,7 @@ main{padding:22px;max-width:1600px;width:100%;margin:auto}.toolbar{display:flex;
         <button class="btn primary" onclick="importForecastWorkbook()">Importer / actualiser le classeur</button>
         <button class="btn" onclick="clearForecastWorkbook()">Effacer les prévisions locales</button>
       </div>
+      <div class="toolbar"><input id="sheetUrl" placeholder="Lien du Google Sheet CTO suivi Stock"><input id="sheetToken" type="password" placeholder="Jeton d'accès (APP_ACCESS_TOKEN)" style="flex:0;min-width:240px"><button class="btn good" onclick="syncGoogleSheet()">Synchroniser Google Sheet</button></div>
       <div id="forecastImportStatus" class="note">Aucun classeur importé dans ce navigateur.</div>
     </div>
     <div class="section card">
@@ -263,6 +261,18 @@ main{padding:22px;max-width:1600px;width:100%;margin:auto}.toolbar{display:flex;
       <p class="small">P/NTM et PEG sont affichés comme indicateurs actuels à partir de tes prévisions personnelles. Leur historique quotidien n'est pas disponible sans archives datées des estimations passées. Un PEG n'est pas calculé si la croissance EPS est nulle ou négative.</p>
     </div>
     <div class="section card"><h3>Méthode et limites</h3><div id="valuationMethod" class="small">P/FCF = capitalisation / FCF LTM ; P/OCF = capitalisation / OCF LTM ; P/E = capitalisation / résultat net LTM ; EV/EBIT = (capitalisation + dette - trésorerie) / EBIT LTM. Les valeurs négatives ou insuffisamment documentées sont laissées vides.</div></div>
+  </section>
+
+  <section id="tab-dossier" class="tab hide">
+    <div class="section card"><h2>Dossier : <span id="dossierName"></span></h2><p class="small">Enregistré automatiquement par ticker dans ce navigateur. Exporte une sauvegarde régulièrement.</p>
+      <div class="ctools"><button onclick="exportDossiers()">Exporter les dossiers</button><label class="small">Restaurer <input type="file" accept=".json" onchange="importDossiers(this)"></label></div></div>
+    <div class="section grid c2">
+      <div class="card"><h3>Thèse</h3><textarea id="thesis" placeholder="Ce que le marché sous-estime, avantage durable, moteurs de croissance…"></textarea></div>
+      <div class="card"><h3>Falsificateurs</h3><textarea id="falsifiers" placeholder="Quels indicateurs invalident la thèse ?"></textarea></div>
+    </div>
+    <div class="section card"><h3>Analyses Claude / Gemini</h3><label class="small">Ajouter un export texte (.md, .txt) <input type="file" accept=".md,.txt" onchange="importNotes(this)"></label><textarea id="aiNotes" style="min-height:220px" placeholder="Colle ici les conclusions de tes analyses."></textarea></div>
+    <div class="section card"><h3>Préparer une analyse (Claude ou Gemini)</h3><p class="small">Modifie la consigne (tu peux y coller les instructions de ton projet ou de ton Gem), puis copie le prompt : il inclut les chiffres LTM et ton dossier.</p>
+      <select id="promptSelect" class="inp" onchange="showPrompt()"></select><textarea id="promptText" onchange="savePrompt()"></textarea><button class="btn primary" onclick="copyPrompt()">Copier le prompt complet</button></div>
   </section>
 
   <section id="tab-ecosystem" class="tab hide">
@@ -327,27 +337,24 @@ let forecastBook={};
 let forecastFilename="";
 try { forecastBook=JSON.parse(localStorage.getItem("equity-forecast-book-v1")||"{}"); forecastFilename=localStorage.getItem("equity-forecast-filename-v1")||""; } catch(e) { forecastBook={}; }
 
-document.querySelectorAll(".nav button").forEach(b=>b.onclick=()=>{document.querySelectorAll(".nav button").forEach(x=>x.classList.toggle("active",x===b));document.querySelectorAll(".tab").forEach(x=>x.classList.add("hide"));document.getElementById("tab-"+b.dataset.tab).classList.remove("hide")});
-
 function esc(v){return String(v??"").replace(/[&<>"]/g,m=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[m]));}
 function fmt(v,kind="number"){if(v==null||v==="")return "—"; if(kind==="pct")return (v*100).toFixed(1)+"%"; if(kind==="money")return new Intl.NumberFormat("fr-FR",{notation:"compact",maximumFractionDigits:2}).format(v); return new Intl.NumberFormat("fr-FR",{maximumFractionDigits:2}).format(v);}
 function status(v){return v?'<span class="tag a">Vérifié</span>':'<span class="tag b">À vérifier</span>';}
 function renderSource(a){return `<span class="source"><span class="source-dot"></span>${esc(a.source_name||a.sourceId||"Source primaire")}${a.filing_url?` · <a target="_blank" href="${esc(a.filing_url)}">document</a>`:""}</span>`}
-function renderTable(headers,rows){return `<div class="tablewrap"><table class="table"><thead><tr>${headers.map(h=>`<th>${esc(h)}</th>`).join("")}</tr></thead><tbody>${rows.join("")}</tbody></table></div>`}
 async function connectBackend(){try{let r=await fetch(API+"/health");let j=await r.json();document.getElementById("engineStatus").textContent=j.ok?`Backend V${j.version||""} connecté`:`Backend indisponible`;alert(j.ok?`Backend connecté · Twelve Data ${j.twelve_data_configured?"configuré":"non configuré"}.`:`Backend indisponible.`);}catch(e){document.getElementById("engineStatus").textContent="Backend indisponible";showSetupHelp(e);}}
 async function loadCompany(analyzeNew=false){
   const t=document.getElementById("ticker").value.trim().toUpperCase(); if(!t)return;
   document.getElementById("engineStatus").textContent=analyzeNew?"Analyse du nouveau filing…":"Extraction SEC en cours…";
   try{
-    const previous=state && state.company?.ticker===t ? state : JSON.parse(localStorage.getItem("equity-engine-v6-"+t)||"null");
-    const r=await fetch(`${API}/api/company?symbol=${encodeURIComponent(t)}`); if(!r.ok)throw new Error(await r.text());
+    const previous=state && state.company?.ticker===t ? state : JSON.parse(localStorage.getItem("equity-engine-v12-"+t)||"null");
+    const r=await fetch(`${API}/api/company?symbol=${encodeURIComponent(t)}${analyzeNew?"&refresh=true":""}`); if(!r.ok)throw new Error(await r.text());
     const fresh=await r.json();
     const prevAcc=new Set((previous?.filings||[]).map(x=>x.accession));
     fresh.new_filings=previous ? (fresh.filings||[]).filter(x=>!prevAcc.has(x.accession) && ["10-Q","10-K","20-F","40-F"].includes(x.form)) : [];
     state=fresh; render();
     document.getElementById("engineStatus").textContent="Données SEC chargées";
     loadValuationHistory(false).catch(e=>{document.getElementById("valuationStatus").textContent="Historique indisponible : "+e.message;});
-    localStorage.setItem("equity-engine-v6-"+t,JSON.stringify(state));
+    store("equity-engine-v12-"+t,JSON.stringify({company:state.company,filings:state.filings}));
     if(analyzeNew){
       const nf=state.new_filings||[];
       document.getElementById("filingStatus").innerHTML=nf.length?`<b>${nf.length} nouveau(x) filing(s)</b> détecté(s) depuis la dernière analyse : ${nf.map(x=>esc(x.form+" · "+x.period)).join(" · ")}`:`Aucun nouveau 10-Q/10-K depuis la dernière analyse locale.`;
@@ -370,37 +377,37 @@ function render(){
  document.getElementById("heroROIC").textContent=fmt((r.roic_simplified||r.roic)?.value,"pct");
  let q=state.quality?.score||0;document.getElementById("quality").textContent=q+"%";document.getElementById("qualityBar").style.width=q+"%";document.getElementById("qualityNote").textContent=`${state.audit?.length||0} éléments traçables · ${state.facts?.length||0} facts XBRL`;
  ["s1","s2","s3","s4","s5","s6"].forEach((id,i)=>document.getElementById(id).textContent=[c.cik?"OK":"—",state.filings.length?"OK":"—",state.facts.length?"OK":"—",Object.keys(m).length?"OK":"—",Object.keys(r).length?"OK":"—",state.history.length?"OK":"—"][i]);
- renderFilings();renderFacts();renderMetrics();renderRatios();renderHistory();renderSignals();renderScore();renderAudit();renderOverviewCharts();renderInvestor();renderKpiTrends();renderBacklog();renderForecasts();renderValuationForecasts();renderValuationHistory();
+ renderFilings();renderFacts();renderMetrics();renderRatios();renderHistory();renderSignals();renderScore();renderAudit();renderOverviewCharts();renderInvestor();renderKpiTrends();renderBacklog();renderForecasts();renderValuationForecasts();renderValuationHistory();loadDossier();
+ document.getElementById("warnings").textContent=(state.warnings||[]).join(" · ");
 }
 function renderFilings(){
  const rows=(state.filings||[]).map(f=>`<tr><td>${esc(f.filing_date)}</td><td>${esc(f.form)}</td><td>${esc(f.period)}</td><td>${renderSource(f)}</td><td class="mono">${esc(f.accession||"")}</td><td>${esc(f.primary_document||"")}</td></tr>`);
  document.getElementById("filings").innerHTML=rows.length?renderTable(["Date","Form","Période","Source","Accession","Document"],rows):'<div class="empty">Aucun filing trouvé.</div>';
 }
 function renderFacts(){
- const rows=(state.facts||[]).slice(0,120).map(f=>`<tr class="trace" onclick='showTrace(${JSON.stringify(f).replace(/'/g,"&#39;")})'><td>${esc(f.canonical_metric||f.tag)}</td><td>${esc(f.tag)}</td><td>${fmt(f.value)}</td><td>${esc(f.unit)}</td><td>${esc(f.period_end)}</td><td>${esc(f.form)}</td><td>${renderSource(f)}</td></tr>`);
- document.getElementById("facts").innerHTML=rows.length?renderTable(["Metric","XBRL tag","Value","Unit","End","Form","Source"],rows):'<div class="empty">Aucun fact standardisé.</div>';
+ const rows=(state.facts||[]).slice(0,120).map(f=>`<tr class="trace" onclick='showTrace(${JSON.stringify(f).replace(/'/g,"&#39;")})'><td>${esc(f.canonical_metric||f.tag)}</td><td>${esc(f.tag)}</td><td>${fmt(f.value)}</td><td>${esc(f.unit)}</td><td>${esc(f.period||f.period_end)}</td><td>${esc(f.form)}</td><td>${renderSource(f)}</td></tr>`);
+ document.getElementById("facts").innerHTML=rows.length?renderTable(["Metric","XBRL tag","Value","Unit","Période","Form","Source"],rows):'<div class="empty">Aucun fact standardisé.</div>';
 }
 function renderMetrics(){
- const rows=Object.entries(state.metrics||{}).map(([k,v])=>`<tr class="trace" onclick='showTrace(${JSON.stringify(v).replace(/'/g,"&#39;")})'><td><b>${esc(k)}</b></td><td>${fmt(v.value,v.kind)}</td><td>${esc(v.period||"LTM")}</td><td>${esc(v.method||"")}</td><td>${renderSource(v)}</td></tr>`);
+ const rows=Object.entries(state.metrics||{}).map(([k,v])=>`<tr class="trace" onclick='showTrace(${JSON.stringify(v).replace(/'/g,"&#39;")})'><td><b>${esc(k)}</b></td><td>${fmt(v.value,v.kind)}</td><td>${esc(v.period||"—")}</td><td>${esc(v.method||"")}</td><td>${renderSource(v)}</td></tr>`);
  document.getElementById("metrics").innerHTML=rows.length?renderTable(["KPI","Valeur","Période","Méthode","Provenance"],rows):'<div class="empty">Aucun KPI.</div>';
 }
 function renderRatios(){
- const groups=[["profitRatios",["operating_margin","gross_margin","roe","roic"]],["cashRatios",["fcf_margin","cfo_margin"]],["balanceRatios",["net_debt_to_fcf","debt_to_assets"]]];
- groups.forEach(([id,ks])=>{document.getElementById(id).innerHTML=ks.map(k=>{let v=state.ratios?.[k];return `<div style="padding:8px 0;border-bottom:1px solid var(--line)"><div class="label">${esc(k)}</div><b>${v?fmt(v.value,"pct"):"—"}</b>${v?`<div class="note">${esc(v.method||"")}</div>`:""}</div>`}).join("")});
+ const groups=[["profitRatios",["operating_margin","gross_margin","net_margin","roe","roic"]],["cashRatios",["fcf_margin","cfo_margin"]],["balanceRatios",["net_debt_to_fcf","debt_to_assets"]]];
+ groups.forEach(([id,ks])=>{document.getElementById(id).innerHTML=ks.map(k=>{let v=state.ratios?.[k];return `<div style="padding:8px 0;border-bottom:1px solid var(--line)"><div class="label">${esc(k)}</div><b>${v?(k==="net_debt_to_fcf"?fmt(v.value)+" ans":fmt(v.value,"pct")):"—"}</b>${v?`<div class="note">${esc(v.method||"")}</div>`:""}</div>`}).join("")});
  const mm=state.market||{};
- const vals=[['P/E LTM',mm.pe_ltm],['P/FCF',mm.p_fcf],['P/OCF',mm.p_ocf],['EV/EBITDA',mm.ev_ebitda]].map(([k,v])=>`<div class="card"><div class="label">${esc(k)}</div><div class="k">${v!=null?fmt(v):"—"}</div><div class="note">${v!=null?'Twelve Data + SEC LTM':'Non calculé sans données de dette/capitalisation adaptées'}</div></div>`).join("");
- document.getElementById("valuation").innerHTML=`<div class="grid c4">${vals}</div><p class="small">P/E = cours / EPS LTM ; P/FCF = cours / FCF par action LTM ; P/OCF = cours / OCF par action LTM. Aucun P/E NTM n'est fabriqué sans consensus identifié.</p>`;
+ const vals=[['P/E LTM',mm.pe_ltm],['P/FCF',mm.p_fcf],['P/OCF',mm.p_ocf],['EV/EBIT',mm.ev_ebit],['EV/EBITDA',mm.ev_ebitda]].map(([k,v])=>`<div class="card"><div class="label">${esc(k)}</div><div class="k">${v!=null?fmt(v):"—"}</div><div class="note">${v!=null?'Twelve Data + SEC LTM':'Non calculé sans données de dette/capitalisation adaptées'}</div></div>`).join("");
+ document.getElementById("valuation").innerHTML=`<div class="grid c4">${vals}</div><p class="small">P/E = capitalisation / résultat net LTM ; P/FCF = capitalisation / FCF LTM ; P/OCF = capitalisation / OCF LTM. Aucun P/E NTM n'est fabriqué sans consensus identifié.</p>`;
 }
 function pctInput(v){ if(v==null||v==='') return null; const n=parseFloat(String(v).replace(',','.').replace('%','')); return Number.isFinite(n)?n/100:null; }
-function sumLast4(key){const d=qData(); const a=d.slice(-4); if(a.length<4) return null; let vals=a.map(x=>x[key]); if(vals.some(v=>typeof v!=='number'||!Number.isFinite(v))) return null; return vals.reduce((x,y)=>x+y,0);}
 function renderInvestor(){
  const d=state.quarterly||[]; const rows=d.slice(-12).reverse().map(x=>`<tr><td><b>${esc(qLabel(x))}</b><div class="small">${esc(x.period_end||'')}</div></td><td>${fmt(x.revenue,'money')}</td><td>${fmt(x.revenue_yoy,'pct')}</td><td>${fmt(x.revenue_qoq,'pct')}</td><td>${fmt(x.gross_margin,'pct')}</td><td>${fmt(x.operating_margin,'pct')}</td><td>${fmt(x.net_margin,'pct')}</td><td>${fmt(x.fcf_margin,'pct')}</td><td>${fmt(x.fcf_conversion,'pct')}</td><td>${fmt(x.eps_diluted)}</td></tr>`);
  document.getElementById('investorQuarterly').innerHTML=d.length>=4?renderTable(['Trimestre','CA','YoY','QoQ','Gross margin','Operating margin','Net margin','FCF margin','FCF conversion','EPS dilué'],rows):'<div class="empty">Moins de 4 trimestres exploitables dans XBRL.</div>';
- const rev=sumLast4('revenue'), oi=sumLast4('operating_income'), ni=sumLast4('net_income'), fcf=sumLast4('fcf'), cfo=sumLast4('cfo');
+ const L=state.ltm||{}, rev=L.revenue??null, oi=L.operating_income??null, ni=L.net_income??null, fcf=L.fcf??null;
  document.getElementById('ltmRevenue').textContent=fmt(rev,'money'); document.getElementById('ltmOI').textContent=fmt(oi,'money'); document.getElementById('ltmFCF').textContent=fmt(fcf,'money'); if(state.investor?.ebitda_ltm!=null) document.getElementById('ltmOInote').textContent=`EBITDA LTM : ${fmt(state.investor.ebitda_ltm,"money")}`;
- const lm=[['Marge brute',(()=>{const v=sumLast4('gross_profit');return v!=null&&rev?v/rev:null})()],['Marge opérationnelle',oi!=null&&rev?oi/rev:null],['Marge nette',ni!=null&&rev?ni/rev:null],['Marge FCF',fcf!=null&&rev?fcf/rev:null]];
+ const lm=[['Marge brute',L.gross_margin??null],['Marge opérationnelle',oi!=null&&rev?oi/rev:null],['Marge nette',ni!=null&&rev?ni/rev:null],['Marge FCF',fcf!=null&&rev?fcf/rev:null]];
  document.getElementById('ltmMargins').innerHTML=lm.map(x=>`<div><div class="label">${esc(x[0])}</div><div class="k">${fmt(x[1],'pct')}</div></div>`).join(''); document.getElementById('ltmEPS').textContent=fmt(state.investor?.annual_eps); document.getElementById('ltmFCFConv').textContent=fmt(ni&&ni!==0&&fcf!=null?fcf/ni:null,'pct'); document.getElementById('ltmFCFPS').textContent=fmt(state.investor?.fcf_per_share); document.getElementById('ltmOCFPS').textContent=fmt(state.investor?.ocf_per_share);
- const inf=state.signals?.inflection; document.getElementById('inflectionBox').innerHTML=inf?`<b>${esc(inf.label)}</b><div class="note">${esc((inf.reasons||[]).join(' · '))}</div>`:'—';
+ const inf=state.signals?.inflection; document.getElementById('inflectionBox').innerHTML=inf?`<b>${esc(inf.label)}</b><div class="note">${esc(inf.reason||'')}</div>`:'—';
  const m=state.market||{}; if(m.available && document.getElementById('valPrice').value==='') document.getElementById('valPrice').value=m.price;
  document.getElementById('marketStatus').textContent=m.available?`Cours fourni par ${m.provider}. Change: ${m.change_pct!=null?m.change_pct.toFixed(2)+'%':''}`:`${m.reason||'Aucun fournisseur de marché configuré'}. Le module accepte aussi un cours saisi manuellement.`;
 }
@@ -412,12 +419,8 @@ function calcInvestorValuation(){
  if([b.eps,b.fcfps,b.ocfps,pe,pfcf,pocf,eg,fg,og].some(v=>v==null||!Number.isFinite(v))) {document.getElementById('projectionTable').innerHTML='<div class="empty">EPS, FCF/share ou OCF/share non disponibles dans XBRL, ou hypothèse invalide.</div>'; return;}
  const arr=[]; let eps=b.eps, f=b.fcfps, o=b.ocfps; for(let y=0;y<=5;y++){arr.push({year:y,eps,pe_price:eps*pe,fcfps:f,pfcf_price:f*pfcf,ocfps:o,pocf_price:o*pocf}); eps*=((1+eg)/(1+sg)); f*=((1+fg)/(1+sg)); o*=((1+og)/(1+sg));}
  const rows=arr.map(x=>`<tr><td><b>${x.year}</b></td><td>${fmt(x.eps)}</td><td>${fmt(x.pe_price)}</td><td>${fmt(x.fcfps)}</td><td>${fmt(x.pfcf_price)}</td><td>${fmt(x.ocfps)}</td><td>${fmt(x.pocf_price)}</td></tr>`); document.getElementById('projectionTable').innerHTML=renderTable(['Année','EPS','Cours P/E','FCF/share','Cours P/FCF','OCF/share','Cours P/OCF'],rows);
- document.getElementById('peProjectionChart').innerHTML=projectionSvg(arr,[['pe_price','P/E','line1','dot1']]); document.getElementById('cashProjectionChart').innerHTML=projectionSvg(arr,[['pfcf_price','P/FCF','line2','dot2'],['pocf_price','P/OCF','line3','dot3']]);
+ const pts=arr.map(x=>({...x,_label:'+'+x.year+' an'})); mountChart('peProjectionChart',pts,[{key:'pe_price',label:'P/E',cls:'line1'}],{}); mountChart('cashProjectionChart',pts,[{key:'pfcf_price',label:'P/FCF',cls:'line2'},{key:'pocf_price',label:'P/OCF',cls:'line3'}],{});
 }
-function projectionSvg(data, series){return chartSvg(data.map(x=>({...x,quarter:String(x.year)})),series.map(s=>({key:s[0],label:s[1],cls:s[2],dot:s[3]})),{money:true,min:0,yearAxis:true});}
-
-
-
 let kpiPeriod="annual";
 function setKpiPeriod(p){kpiPeriod=p;document.getElementById("kpiAnnualBtn").classList.toggle("primary",p==="annual");document.getElementById("kpiQuarterBtn").classList.toggle("primary",p==="quarterly");renderKpiTrends();}
 function renderKpiTrends(){
@@ -425,8 +428,8 @@ function renderKpiTrends(){
  const quarterly=[...(state.quarterly||[])].sort((a,b)=>String(a.period_end).localeCompare(String(b.period_end)));
  const d=kpiPeriod==="annual"?annual.slice(-10):quarterly.slice(-20);
  document.getElementById("kpiPeriodNote").textContent=kpiPeriod==="annual"?"Historique annuel SEC/XBRL · jusqu'à 10 exercices disponibles.":"Historique trimestriel fiscal SEC/XBRL · jusqu'à 20 trimestres disponibles.";
- document.getElementById("kpiGrowthChart").innerHTML=chartSvg(d,[{key:"revenue_yoy",label:"Croissance CA YoY",cls:"line1",dot:"dot1"}],{pct:true});
- document.getElementById("kpiMarginsChart").innerHTML=chartSvg(d,[{key:"net_margin",label:"Marge nette",cls:"line1",dot:"dot1"},{key:"cfo_margin",label:"Marge OCF",cls:"line2",dot:"dot2"},{key:"fcf_margin",label:"Marge FCF",cls:"line3",dot:"dot3"}],{pct:true});
+ mountChart("kpiGrowthChart",d,[{key:"revenue_yoy",label:"Croissance CA YoY",cls:"line1",dot:"dot1"}],{pct:true});
+ mountChart("kpiMarginsChart",d,[{key:"net_margin",label:"Marge nette",cls:"line1",dot:"dot1"},{key:"cfo_margin",label:"Marge OCF",cls:"line2",dot:"dot2"},{key:"fcf_margin",label:"Marge FCF",cls:"line3",dot:"dot3"}],{pct:true});
  const rows=d.slice().reverse().map(x=>`<tr><td><b>${esc(kpiPeriod==="annual"?x.year:qLabel(x))}</b><div class="small">${esc(x.period_end||"")}</div></td><td>${fmt(x.revenue,"money")}</td><td>${fmt(x.revenue_yoy,"pct")}</td><td>${fmt(x.net_income,"money")}</td><td>${fmt(x.net_margin,"pct")}</td><td>${fmt(x.cfo,"money")}</td><td>${fmt(x.cfo_margin,"pct")}</td><td>${fmt(x.fcf,"money")}</td><td>${fmt(x.fcf_margin,"pct")}</td></tr>`);
  document.getElementById("kpiTrendTable").innerHTML=rows.length?renderTable(["Période","CA","Croissance CA","Résultat net","Marge nette","OCF","Marge OCF","FCF","Marge FCF"],rows):'<div class="empty">Données insuffisantes pour cette vue. Charge un ticker SEC disposant des périodes correspondantes.</div>';
 }
@@ -506,8 +509,8 @@ function renderForecasts(){
  const rc=revs.length>1?forecastCagr(revs[0].revenue_bn,revs[revs.length-1].revenue_bn,revs[revs.length-1].year-revs[0].year):null;
  const ec=epss.length>1?forecastCagr(epss[0].eps,epss[epss.length-1].eps,epss[epss.length-1].year-epss[0].year):null;
  document.getElementById("forecastRevenueCagr").textContent=forecastPct(rc);document.getElementById("forecastEpsCagr").textContent=forecastPct(ec);
- document.getElementById("forecastRevenueChart").innerHTML=chartSvg(fs,[{key:"revenue_bn",label:"CA (Md)",cls:"chartBar"}],{bars:true,money:false,min:0});
- document.getElementById("forecastEpsChart").innerHTML=chartSvg(fs,[{key:"eps",label:"EPS",cls:"chartBar2"}],{bars:true,min:0});
+ mountChart("forecastRevenueChart",fs,[{key:"revenue_bn",label:"CA (Md)",cls:"chartBar"}],{bars:true});
+ mountChart("forecastEpsChart",fs,[{key:"eps",label:"EPS",cls:"chartBar2"}],{bars:true});
  const rows=fs.map(x=>{
   const fwdPe=live!=null&&x.eps>0?live/x.eps:null;
   const peg=live!=null&&x.eps>0&&x.eps_growth>0?fwdPe/(x.eps_growth*100):null;
@@ -523,46 +526,11 @@ function renderHistory(){
 
 function qLabel(z){return z.quarter?`${z.quarter} ${String(z.fy||"").replace(".0","")}`:`${z.year}`;}
 function qData(){return [...(state.quarterly||[])].sort((a,b)=>String(a.period_end).localeCompare(String(b.period_end))).slice(-12);}
-function chartSvg(data, series, opts={}){
-  const W=760,H=250,p={l:48,r:16,t:16,b:34},iw=W-p.l-p.r,ih=H-p.t-p.b;
-  const vals=series.flatMap(s=>data.map(d=>d[s.key]).filter(v=>typeof v==='number'&&Number.isFinite(v)));
-  if(!vals.length)return '<div class="empty">Données trimestrielles insuffisantes.</div>';
-  let min=opts.min!=null?opts.min:Math.min(0,...vals), max=opts.max!=null?opts.max:Math.max(...vals);
-  if(max===min){max+=1;min-=1;} const pad=(max-min)*.08; if(opts.min==null)min=Math.min(0,min-pad); if(opts.max==null)max=max+pad;
-  const x=i=>p.l+(data.length===1?iw/2:i*iw/(data.length-1)); const y=v=>p.t+(max-v)/(max-min)*ih;
-  let svg=`<svg class="chart" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">`;
-  for(let i=0;i<=4;i++){const v=min+(max-min)*i/4,yy=y(v);svg+=`<line class="gridline" x1="${p.l}" x2="${W-p.r}" y1="${yy}" y2="${yy}"/><text x="${p.l-7}" y="${yy+3}" text-anchor="end">${opts.pct?Math.round(v*100)+"%":fmt(v,"money")}</text>`;}
-  svg+=`<line class="axis" x1="${p.l}" x2="${W-p.r}" y1="${H-p.b}" y2="${H-p.b}"/>`;
-  if(opts.bars){const bw=Math.max(8,Math.min(30,iw/data.length*.55)); data.forEach((d,i)=>{const v=d[series[0].key];if(typeof v!=='number')return;const yy=y(Math.max(0,v)), y0=y(Math.max(0,min));let h=Math.abs(y0-yy);const labelY=Math.max(p.t+11,Math.min(H-p.b-4,Math.min(yy,y0)-6));svg+=`<rect class="${series[0].cls||'bar'}" x="${x(i)-bw/2}" y="${Math.min(yy,y0)}" width="${bw}" height="${Math.max(1,h)}" rx="3"><title>${qLabel(d)} · ${series[0].label}: ${fmt(v,opts.money?'money':opts.pct?'pct':'number')}</title></rect><text class="barValue" x="${x(i)}" y="${labelY}" text-anchor="middle">${fmt(v,opts.money?'money':opts.pct?'pct':'number')}</text>`;});}
-  else if(opts.doubleBars){const bw=Math.max(5,Math.min(18,iw/data.length*.18));data.forEach((d,i)=>[0,1].forEach(j=>{const key=series[j].key,v=d[key];if(typeof v!=='number')return;const xx=x(i)+(j-.5)*(bw+3), yy=y(Math.max(0,v)),y0=y(Math.max(0,min)),h=Math.abs(y0-yy),labelY=Math.max(p.t+11,Math.min(H-p.b-4,Math.min(yy,y0)-6));svg+=`<rect class="${series[j].cls}" x="${xx-bw/2}" y="${Math.min(yy,y0)}" width="${bw}" height="${Math.max(1,h)}" rx="2"><title>${qLabel(d)} · ${series[j].label}: ${fmt(v,'money')}</title></rect><text class="barValue" x="${xx}" y="${labelY}" text-anchor="middle">${fmt(v,'money')}</text>`;}));}
-  // Bars are intentionally pure bar charts: never overlay connecting polylines or dots.
-  if(!opts.bars && !opts.doubleBars) series.forEach((s,si)=>{let pts=data.map((d,i)=>typeof d[s.key]==='number'?`${x(i)},${y(d[s.key])}`:null);let groups=[];let cur=[];pts.forEach(pt=>{if(pt)cur.push(pt);else if(cur.length){groups.push(cur);cur=[];}});if(cur.length)groups.push(cur);groups.forEach(g=>{if(g.length>1)svg+=`<polyline class="${s.cls}" points="${g.join(' ')}"/>`;g.forEach(pt=>{const [cx,cy]=pt.split(',');svg+=`<circle class="${s.dot}" cx="${cx}" cy="${cy}" r="3"><title>${esc(s.label)}</title></circle>`;});});});
-  data.forEach((d,i)=>{if(i%2===0||data.length<=7)svg+=`<text x="${x(i)}" y="${H-9}" text-anchor="middle">${esc(qLabel(d))}</text>`;});
-  svg+='</svg>';return svg;
-}
 let synthesisPeriod = "annual"; // "annual" (12M / LTM) | "quarterly" (3M)
-let synthesisZoomAxis = "xy";  // "x" | "y" | "xy"
-const synthesisZoomState = {
-  quarterRevenueChart: null,
-  marginChart: null,
-  profitCashChart: null,
-  growthChart: null
-};
-
 function setSynthesisPeriod(p){
-  synthesisPeriod = p;
-  document.getElementById("synthAnnualBtn")?.classList.toggle("primary", p === "annual");
-  document.getElementById("synthQuarterBtn")?.classList.toggle("primary", p === "quarterly");
-  resetSynthesisZoom();
-  renderOverviewCharts();
-}
-
-function setSynthesisZoomAxis(axis){
-  synthesisZoomAxis = ["x","y","xy"].includes(axis) ? axis : "xy";
-}
-
-function resetSynthesisZoom(){
-  Object.keys(synthesisZoomState).forEach(k => { synthesisZoomState[k] = null; });
+  synthesisPeriod=p;
+  document.getElementById("synthAnnualBtn").classList.toggle("primary",p==="annual");
+  document.getElementById("synthQuarterBtn").classList.toggle("primary",p==="quarterly");
   renderOverviewCharts();
 }
 
@@ -570,125 +538,21 @@ function synthesisRows(){
   if(synthesisPeriod === "quarterly"){
     return [...(state.quarterly || [])]
       .sort((a,b) => String(a.period_end).localeCompare(String(b.period_end)))
-      .slice(-16)
+      .slice(-24)
       .map(x => ({
         ...x,
         _label: qLabel(x),
-        _basis: (x.provenance?.revenue?.method || "").includes("FY annuel") ? "3M (Q4 dérivé)" : "Three Months Ended (3M)"
+        _basis: (x.provenance?.revenue?.method || "").includes("dérivé") ? "3M dérivé" : "Three Months Ended (3M)"
       }));
   }
   const annual = [...(state.history || [])]
     .sort((a,b) => String(a.year).localeCompare(String(b.year)))
-    .slice(-9)
-    .map(x => ({
-      ...x,
-      _label: `${x.year} (12M)`,
-      _basis: "Twelve Months Ended (12M)",
-      period_end: x.source?.period_end || `${x.year}-12-31`
-    }));
-  const ltm = state.ltm && state.ltm.revenue != null ? [{
-    year: "LTM",
-    _label: "LTM (12M)",
-    _basis: "Twelve Months Ended (4Q LTM)",
-    period_end: state.investor?.latest_period || "LTM",
-    revenue: state.ltm.revenue,
-    revenue_yoy: annual.length && annual[annual.length-1].revenue
-      ? state.ltm.revenue / annual[annual.length-1].revenue - 1
-      : null,
-    gross_margin: state.ltm.gross_margin,
-    operating_margin: state.ltm.operating_margin,
-    net_margin: state.ltm.net_margin,
-    fcf: state.ltm.fcf,
-    fcf_margin: state.ltm.fcf_margin
-  }] : [];
+    .slice(-10)
+    .map(x => ({...x,_label:`${x.year} (12M)`,_basis:"Twelve Months Ended (12M)"}));
+  const L=state.ltm||{};
+  const last=annual[annual.length-1];
+  const ltm = L.revenue!=null && last?.period_end!==L.end ? [{...L,_label:"LTM (12M)",_basis:"Twelve Months Ended (LTM)",period_end:L.end}] : [];
   return [...annual, ...ltm];
-}
-
-function bindZoomableChart(containerId, fullData, series, opts){
-  const box = document.getElementById(containerId);
-  if(!box) return;
-  const st = synthesisZoomState[containerId] || { i0: 0, i1: Math.max(0, fullData.length - 1), yMin: null, yMax: null };
-  const sliceData = fullData.slice(st.i0, st.i1 + 1);
-  const effectiveOpts = {
-    ...opts,
-    min: (synthesisZoomAxis !== "x" && st.yMin != null) ? st.yMin : opts.min,
-    max: (synthesisZoomAxis !== "x" && st.yMax != null) ? st.yMax : opts.max,
-    labelsOverride: sliceData.map(d => d._label)
-  };
-  box.innerHTML = chartSvg(sliceData, series, effectiveOpts);
-
-  const svg = box.querySelector("svg");
-  if(!svg || sliceData.length < 2) return;
-
-  // Zoom molette (X, Y ou XY)
-  svg.addEventListener("wheel", (ev) => {
-    ev.preventDefault();
-    const factor = ev.deltaY < 0 ? 0.8 : 1.25;
-    let i0 = st.i0, i1 = st.i1;
-    let yMin = effectiveOpts.min, yMax = effectiveOpts.max;
-    const vals = series.flatMap(s => sliceData.map(d => d[s.key]).filter(v => typeof v === "number" && Number.isFinite(v)));
-    if(vals.length){
-      if(yMin == null) yMin = Math.min(0, ...vals);
-      if(yMax == null) yMax = Math.max(...vals);
-    }
-
-    if(synthesisZoomAxis === "x" || synthesisZoomAxis === "xy"){
-      const span = Math.max(2, Math.round((i1 - i0 + 1) * factor));
-      const mid = Math.round((i0 + i1) / 2);
-      i0 = Math.max(0, mid - Math.floor(span / 2));
-      i1 = Math.min(fullData.length - 1, i0 + span - 1);
-    }
-    if((synthesisZoomAxis === "y" || synthesisZoomAxis === "xy") && yMin != null && yMax != null){
-      const spanY = Math.max(1e-9, (yMax - yMin) * factor);
-      const midY = (yMin + yMax) / 2;
-      yMin = midY - spanY / 2;
-      yMax = midY + spanY / 2;
-    }
-    synthesisZoomState[containerId] = { i0, i1, yMin, yMax };
-    renderOverviewCharts();
-  }, { passive: false });
-
-  // Sélection rectangle par glisser-déposer
-  let dragStart = null;
-  svg.addEventListener("pointerdown", (ev) => {
-    const rect = svg.getBoundingClientRect();
-    dragStart = { x: (ev.clientX - rect.left) / rect.width, y: (ev.clientY - rect.top) / rect.height };
-  });
-  svg.addEventListener("pointerup", (ev) => {
-    if(!dragStart) return;
-    const startPt = dragStart;
-    dragStart = null;
-    const rect = svg.getBoundingClientRect();
-    const x2 = (ev.clientX - rect.left) / rect.width;
-    const y2 = (ev.clientY - rect.top) / rect.height;
-    const dx = Math.abs(x2 - startPt.x), dy = Math.abs(y2 - startPt.y);
-    if(dx < 0.04 && dy < 0.04) return;
-
-    let i0 = st.i0, i1 = st.i1;
-    let yMin = effectiveOpts.min, yMax = effectiveOpts.max;
-    const vals = series.flatMap(s => sliceData.map(d => d[s.key]).filter(v => typeof v === "number" && Number.isFinite(v)));
-    if(vals.length){
-      if(yMin == null) yMin = Math.min(0, ...vals);
-      if(yMax == null) yMax = Math.max(...vals);
-    }
-    if((synthesisZoomAxis === "x" || synthesisZoomAxis === "xy") && dx >= 0.04){
-      const n = sliceData.length;
-      const a = Math.max(0, Math.min(n - 1, Math.floor(Math.min(x2, startPt.x) * n)));
-      const b = Math.max(a + 1, Math.min(n - 1, Math.ceil(Math.max(x2, startPt.x) * n)));
-      i0 = st.i0 + a;
-      i1 = Math.min(fullData.length - 1, st.i0 + b);
-    }
-    if((synthesisZoomAxis === "y" || synthesisZoomAxis === "xy") && dy >= 0.04 && yMin != null && yMax != null){
-      const top = Math.min(y2, startPt.y);
-      const bot = Math.max(y2, startPt.y);
-      const spanY = yMax - yMin;
-      const newMax = yMax - top * spanY;
-      const newMin = yMax - bot * spanY;
-      if(newMax > newMin){ yMin = newMin; yMax = newMax; }
-    }
-    synthesisZoomState[containerId] = { i0, i1, yMin, yMax };
-    renderOverviewCharts();
-  });
 }
 
 function renderOverviewCharts(){
@@ -702,23 +566,11 @@ function renderOverviewCharts(){
     const el = document.getElementById(id);
     if(el) el.textContent = basisTag;
   });
-  const noteEl = document.getElementById("synthesisSourceNote");
-  if(noteEl) noteEl.textContent = `${srcText} — Molette ou glisser-déposer pour zoomer (${synthesisZoomAxis.toUpperCase()}).`;
-
-  bindZoomableChart("quarterRevenueChart", d, [{key:"revenue",label:"Revenue",cls:"chartBar"}], {bars:true,money:true});
-  bindZoomableChart("marginChart", d, [
-    {key:"gross_margin",label:"Marge brute",cls:"line1",dot:"dot1"},
-    {key:"operating_margin",label:"Marge opérationnelle",cls:"line2",dot:"dot2"},
-    {key:"fcf_margin",label:"Marge FCF",cls:"line3",dot:"dot3"}
-  ], {pct:true,min:0});
-  bindZoomableChart("profitCashChart", d, [
-    {key:"net_income",label:"Bénéfice net",cls:"chartBar",dot:"dot1"},
-    {key:"fcf",label:"FCF",cls:"chartBar2",dot:"dot2"}
-  ], {doubleBars:true,money:true});
-  bindZoomableChart("growthChart", d, [
-    {key:"revenue_yoy",label:"Revenue YoY",cls:"line1",dot:"dot1"},
-    {key:"fcf_margin",label:"Marge FCF",cls:"line2",dot:"dot2"}
-  ], {pct:true,min:0});
+  document.getElementById("synthesisSourceNote").textContent = srcText;
+  mountChart("quarterRevenueChart", d, [{key:"revenue",label:"CA",cls:"chartBar"}], {bars:true,money:true});
+  mountChart("marginChart", d, [{key:"gross_margin",label:"Marge brute",cls:"line1"},{key:"operating_margin",label:"Marge opérationnelle",cls:"line2"},{key:"net_margin",label:"Marge nette",cls:"chartBar"},{key:"fcf_margin",label:"Marge FCF",cls:"line3"}], {pct:true});
+  mountChart("profitCashChart", d, [{key:"net_income",label:"Bénéfice net",cls:"chartBar"},{key:"fcf",label:"FCF",cls:"chartBar2"}], {bars:true,money:true});
+  mountChart("growthChart", d, [{key:"revenue_yoy",label:"Croissance CA",cls:"line1"},{key:"fcf_margin",label:"Marge FCF",cls:"line2"}], {pct:true});
 
   const rows = d.slice().reverse().map(x => `<tr>
     <td><b>${esc(x._label || qLabel(x))}</b><div class="small">${esc(x.period_end || "")} · ${esc(x._basis || "")}</div></td>
@@ -774,15 +626,9 @@ function renderValuationHistory(){
  const vals=rows.map(x=>x.multiples[key]),current=vals.length?vals[vals.length-1]:null,med=quantile(vals,.5),q1=quantile(vals,.25),q3=quantile(vals,.75);
  document.getElementById("valCurrent").textContent=current!=null?fmt(current)+"x":"—";document.getElementById("valMedian").textContent=med!=null?fmt(med)+"x":"—";document.getElementById("valQ1").textContent=q1!=null?fmt(q1)+"x":"—";document.getElementById("valQ3").textContent=q3!=null?fmt(q3)+"x":"—";
  if(!rows.length){box.innerHTML='<div class="empty">Pas assez de données publiées pour calculer ce multiple sur la période choisie. Vérifie le ticker, les actions en circulation et les filings SEC.</div>';return;}
- const W=1100,H=320,L=62,R=20,T=18,B=42,iw=W-L-R,ih=H-T-B;let min=Math.min(...vals),max=Math.max(...vals);if(max===min){max+=1;min=Math.max(0,min-1);}const pad=(max-min)*.08;min=Math.max(0,min-pad);max+=pad;
- const x=i=>L+(rows.length===1?iw/2:i*iw/(rows.length-1)),y=v=>T+(max-v)/(max-min)*ih;
- let svg=`<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="${labels[key]} historique quotidien" style="width:100%;height:auto;overflow:visible">`;
- for(let i=0;i<=4;i++){const v=min+(max-min)*i/4,yy=y(v);svg+=`<line x1="${L}" x2="${W-R}" y1="${yy}" y2="${yy}" stroke="#34435d" stroke-width="1"/><text x="${L-10}" y="${yy+4}" text-anchor="end" fill="#9aabc5" font-size="12">${v.toFixed(1)}x</text>`;}
- const pts=rows.map((d,i)=>`${x(i).toFixed(1)},${y(d.multiples[key]).toFixed(1)}`).join(" ");svg+=`<polyline points="${pts}" fill="none" stroke="#70a9ff" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>`;
- if(med!=null)svg+=`<line x1="${L}" x2="${W-R}" y1="${y(med)}" y2="${y(med)}" stroke="#f5c75b" stroke-dasharray="6 5" stroke-width="1.5"/><text x="${W-R}" y="${y(med)-7}" text-anchor="end" fill="#f5c75b" font-size="11">Médiane ${med.toFixed(1)}x</text>`;
- [0,Math.floor((rows.length-1)/2),rows.length-1].forEach(i=>{if(i>=0){svg+=`<text x="${x(i)}" y="${H-12}" text-anchor="${i===0?"start":i===rows.length-1?"end":"middle"}" fill="#9aabc5" font-size="12">${rows[i].date}</text>`;}});
- svg+=`<rect x="${L}" y="${T}" width="${iw}" height="${ih}" fill="transparent" stroke="none"><title>${rows.length} séances. Dernier point ${rows[rows.length-1].date} : ${current?.toFixed(2)}x</title></rect></svg>`;box.innerHTML=svg;
- document.getElementById("valuationMethod").textContent=`${labels[key]} · ${rows.length} observations quotidiennes. Les ratios sont calculés avec les quatre derniers trimestres publiés à chaque date. ${data.method||""} ${data.limitations?.join(" ")||""}`;
+ mountChart("valuationChart",rows.map(d=>({date:d.date,m:d.multiples[key]})),[{key:"m",label:labels[key],cls:"line1"}],{refLine:med,height:340});
+ const last=rows[rows.length-1];
+ document.getElementById("valuationMethod").textContent=`${labels[key]} · ${rows.length} séances · dernier point ${last.date} : comptes 12 mois au ${last.ltm_end} (${last.ltm_basis==="FY_12M"?"exercice publié":"4 × 3 mois"}), bilan au ${last.balance_end||"n.d."}, ${last.share_source||"actions n.d."}. Ligne jaune : médiane. ${data.method||""} ${data.limitations?.join(" ")||""}`;
 }
 
 function showTrace(obj){
@@ -794,6 +640,150 @@ function calcScenario(){
  const fcf=rev*margin, equity=fcf*mult, per=equity/shares;
  document.getElementById("scenarioResult").innerHTML=`FCF terminal = <b>${fmt(fcf,"money")}</b> · valeur des capitaux propres = <b>${fmt(equity,"money")}</b> · valeur par action = <b>${fmt(per)}</b>. <span class="small">Hypothèses utilisateur — pas des données observées.</span>`;
 }
+/* ───────── V12 : graphiques zoomables ───────── */
+const COLORS={line1:"#71a7ff",line2:"#55d3a2",line3:"#f0bd58",chartBar:"#4b8ee8",chartBar2:"#53b982"};
+const chartViews={}, chartStore={};
+function axisFmt(v,o){return o.pct?(v*100).toFixed(Math.abs(v)<.1&&v!==0?1:0)+" %":o.money?fmt(v,"money"):fmt(v);}
+function labelOf(d){return d._label||(d.quarter?qLabel(d):d.date||String(d.year));}
+function mountChart(id,data,series,opts={}){
+  const el=document.getElementById(id); if(!el)return;
+  const sig=data.length+"|"+labelOf(data[0]||{})+"|"+labelOf(data[data.length-1]||{});
+  if(!chartViews[id]||chartViews[id].sig!==sig) chartViews[id]={sig,a:0,b:data.length-1};
+  chartStore[id]={data,series,opts}; drawChart(id);
+}
+function drawChart(id){
+  const el=document.getElementById(id),{data,series,opts}=chartStore[id],v=chartViews[id];
+  const view=data.slice(v.a,v.b+1), num=x=>typeof x==="number"&&Number.isFinite(x);
+  const vals=view.flatMap(d=>series.map(s=>d[s.key])).filter(num);
+  if(!vals.length){el.innerHTML='<div class="empty">Données insuffisantes.</div>';return;}
+  const full=document.fullscreenElement===el.closest(".card");
+  const W=Math.max(320,el.clientWidth||700),H=full?Math.max(320,window.innerHeight-190):(opts.height||260),L=64,R=12,T=18,B=30,iw=W-L-R,ih=H-T-B;
+  let min=Math.min(...vals),max=Math.max(...vals);
+  if(opts.bars){min=Math.min(0,min);max=Math.max(0,max);}          // barres : toujours depuis zéro
+  const pad=(max-min||Math.abs(max)||1)*.1; max+=pad; if(!opts.bars||min<0)min-=pad;
+  const n=view.length, band=iw/n, x=i=>L+band*(i+.5), y=z=>T+(max-z)/(max-min)*ih;
+  let s=`<svg width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" class="chart" style="height:${H}px;touch-action:pan-y">`;
+  for(let i=0;i<=4;i++){const z=min+(max-min)*i/4;s+=`<line class="gridline" x1="${L}" x2="${W-R}" y1="${y(z)}" y2="${y(z)}"/><text x="${L-6}" y="${y(z)+3}" text-anchor="end">${axisFmt(z,opts)}</text>`;}
+  if(min<0&&max>0)s+=`<line x1="${L}" x2="${W-R}" y1="${y(0)}" y2="${y(0)}" stroke="#8fa3c4"/>`;
+  if(opts.bars){
+    const bw=Math.max(1,Math.min(34,band*.8/series.length));
+    view.forEach((d,i)=>series.forEach((se,j)=>{const z=d[se.key];if(!num(z))return;const xx=x(i)+(j-(series.length-1)/2)*bw;
+      s+=`<rect fill="${COLORS[se.cls]}" x="${xx-bw*.46}" y="${Math.min(y(z),y(0))}" width="${bw*.92}" height="${Math.max(1,Math.abs(y(z)-y(0)))}" rx="2"/>`;
+      if(bw>=30)s+=`<text class="barValue" x="${xx}" y="${z>=0?y(z)-4:y(z)+11}" text-anchor="middle">${axisFmt(z,opts)}</text>`;}));
+  } else series.forEach(se=>{
+    let path="",pen=false;
+    view.forEach((d,i)=>{const z=d[se.key];if(!num(z)){pen=false;return;}path+=`${pen?"L":"M"}${x(i).toFixed(1)} ${y(z).toFixed(1)} `;pen=true;});
+    s+=`<path d="${path}" fill="none" stroke="${COLORS[se.cls]}" stroke-width="2.2"/>`;
+    if(n<=40)view.forEach((d,i)=>{if(num(d[se.key]))s+=`<circle cx="${x(i)}" cy="${y(d[se.key])}" r="3" fill="${COLORS[se.cls]}"/>`;});
+  });
+  if(opts.refLine!=null&&opts.refLine>=min&&opts.refLine<=max)s+=`<line x1="${L}" x2="${W-R}" y1="${y(opts.refLine)}" y2="${y(opts.refLine)}" stroke="#f5c75b" stroke-dasharray="6 5"/>`;
+  const step=Math.max(1,Math.ceil(n/Math.floor(iw/80)));
+  view.forEach((d,i)=>{if((n-1-i)%step===0)s+=`<text x="${x(i)}" y="${H-9}" text-anchor="${i===n-1&&n>8?"end":"middle"}">${esc(labelOf(d))}</text>`;});
+  s+=`<line class="cursor" y1="${T}" y2="${H-B}" stroke="#aebbd3" stroke-dasharray="3 3" visibility="hidden"/><rect class="sel" y="${T}" height="${ih}" fill="#70a9ff33" visibility="hidden"/></svg>`;
+  el.innerHTML=`<div class="ctools"><button data-z="in" title="Zoomer">＋</button><button data-z="out" title="Dézoomer">－</button><button data-z="left">◀</button><button data-z="right">▶</button><button data-z="reset">Tout</button><button data-z="full" title="Plein écran">⛶</button><span class="small">${esc(labelOf(view[0]))} → ${esc(labelOf(view[n-1]))} (${n}/${data.length})</span></div>${s}<div class="ctip small">Survole pour lire les valeurs · glisse pour zoomer · Ctrl + molette · double-clic pour revenir.</div>`;
+  el.querySelectorAll("[data-z]").forEach(b=>b.onclick=()=>zoomChart(id,b.dataset.z));
+  const svg=el.querySelector("svg"),cur=svg.querySelector(".cursor"),sel=svg.querySelector(".sel"),tip=el.querySelector(".ctip");
+  const at=ev=>{const px=ev.clientX-svg.getBoundingClientRect().left;return {px,i:Math.max(0,Math.min(n-1,Math.floor((px-L)/band)))};};
+  let start=null;
+  svg.onpointermove=ev=>{const {px,i}=at(ev);cur.setAttribute("x1",x(i));cur.setAttribute("x2",x(i));cur.setAttribute("visibility","visible");
+    tip.innerHTML=`<b>${esc(labelOf(view[i]))}</b> · `+series.map(se=>`<span style="color:${COLORS[se.cls]}">${esc(se.label)} : ${axisFmt(view[i][se.key]??null,opts).replace("NaN","—")}</span>`).join(" · ");
+    if(start){sel.setAttribute("x",Math.min(px,start.px));sel.setAttribute("width",Math.abs(px-start.px));sel.setAttribute("visibility","visible");}};
+  svg.onpointerdown=ev=>{start=at(ev);svg.setPointerCapture(ev.pointerId);};
+  svg.onpointerup=ev=>{const e=at(ev),s0=start;start=null;sel.setAttribute("visibility","hidden");
+    if(s0&&Math.abs(e.px-s0.px)>12&&e.i!==s0.i){const a=v.a+Math.min(e.i,s0.i),b=v.a+Math.max(e.i,s0.i);v.a=a;v.b=b;drawChart(id);}};
+  svg.ondblclick=()=>zoomChart(id,"reset");
+  svg.addEventListener("wheel",ev=>{if(!ev.ctrlKey&&!full)return;ev.preventDefault();zoomChart(id,ev.deltaY<0?"in":"out");},{passive:false});
+}
+function zoomChart(id,action){
+  const v=chartViews[id],total=chartStore[id].data.length,span=v.b-v.a+1;
+  if(action==="full"){const card=document.getElementById(id).closest(".card");document.fullscreenElement?document.exitFullscreen():card.requestFullscreen?.();return;}
+  let a=v.a,len=span;
+  if(action==="reset"){a=0;len=total;}
+  if(action==="in"){len=Math.max(Math.min(3,total),Math.round(span*.7));a=v.b-len+1;}   // ancré sur la période la plus récente
+  if(action==="out"){len=Math.min(total,Math.round(span*1.45)+1);a=v.b-len+1;}
+  if(action==="left")a-=Math.max(1,Math.round(span/4));
+  if(action==="right")a+=Math.max(1,Math.round(span/4));
+  v.a=Math.max(0,Math.min(total-len,a));v.b=v.a+len-1;drawChart(id);
+}
+const redrawAll=()=>Object.keys(chartStore).forEach(id=>{const e=document.getElementById(id);if(e&&e.clientWidth)drawChart(id);});
+window.addEventListener("resize",redrawAll);document.addEventListener("fullscreenchange",()=>setTimeout(redrawAll,50));
+
+/* ───────── V12 : tableaux zoomables ───────── */
+let tableZoom=Number(store("eq-table-zoom")||100);
+function store(k,v){try{if(v===undefined)return localStorage.getItem(k);localStorage.setItem(k,v);}catch(e){return null;}}
+function renderTable(headers,rows){return `<div class="tblock"><div class="ctools"><button data-t="minus">A−</button><button data-t="plus">A+</button><button data-t="full">⛶ Plein écran</button><button data-t="csv">CSV</button></div><div class="tablewrap"><table class="table" style="font-size:${tableZoom}%"><thead><tr>${headers.map(h=>`<th>${esc(h)}</th>`).join("")}</tr></thead><tbody>${rows.join("")}</tbody></table></div></div>`;}
+document.addEventListener("click",ev=>{
+  const b=ev.target.closest("[data-t]");if(!b)return;const block=b.closest(".tblock"),t=block.querySelector("table");
+  if(b.dataset.t==="full"){document.fullscreenElement?document.exitFullscreen():block.requestFullscreen?.();return;}
+  if(b.dataset.t==="csv"){const csv=[...t.rows].map(r=>[...r.cells].map(c=>{let s=c.innerText.replace(/\s+/g," ").trim();if(/^[=+@]/.test(s))s="'"+s;return `"${s.replace(/"/g,'""')}"`;}).join(";")).join("\r\n");
+    const a=document.createElement("a");a.href=URL.createObjectURL(new Blob(["\ufeff"+csv],{type:"text/csv"}));a.download=`${state.company?.ticker||"tableau"}.csv`;a.click();return;}
+  tableZoom=Math.max(70,Math.min(180,tableZoom+(b.dataset.t==="plus"?10:-10)));store("eq-table-zoom",tableZoom);
+  document.querySelectorAll("table.table").forEach(x=>x.style.fontSize=tableZoom+"%");
+});
+
+/* ───────── V12 : navigation groupée ───────── */
+const GROUPS=[["Synthèse",[["overview","Vue d'ensemble"]]],
+  ["Données SEC",[["filings","Filings"],["history","Historique"],["metrics","KPI LTM"],["ratios","Ratios"],["facts","XBRL"],["audit","Traçabilité"]]],
+  ["Analyse",[["investor","Investisseur"],["kpi","KPI & Backlog"],["signals","Signaux"],["scenarios","Scénarios"],["score","Score"]]],
+  ["Valorisation",[["valuation","Multiples historiques"],["forecasts","Prévisions CTO"]]],
+  ["Dossier & IA",[["dossier","Thèse & prompts"],["ecosystem","Écosystème"]]]];
+function showTab(tab){
+  const gi=GROUPS.findIndex(g=>g[1].some(t=>t[0]===tab)),g=GROUPS[gi];
+  document.querySelectorAll(".tab").forEach(x=>x.classList.toggle("hide",x.id!=="tab-"+tab));
+  document.querySelectorAll(".nav button").forEach((b,i)=>b.classList.toggle("active",i===gi));
+  const sub=document.getElementById("subnav");
+  sub.innerHTML=g[1].length>1?g[1].map(t=>`<button class="btn ${t[0]===tab?"primary":""}" data-tab="${t[0]}">${esc(t[1])}</button>`).join(""):"";
+  sub.querySelectorAll("button").forEach(b=>b.onclick=()=>showTab(b.dataset.tab));
+  redrawAll();
+}
+document.querySelector(".nav").innerHTML=GROUPS.map((g,i)=>`<button data-g="${i}">${i+1} · ${g[0]}</button>`).join("");
+document.querySelectorAll(".nav button").forEach(b=>b.onclick=()=>showTab(GROUPS[b.dataset.g][1][0][0]));
+
+/* ───────── V12 : dossier par société et prompts ───────── */
+const DOSSIER_FIELDS=["thesis","falsifiers","bear","base","bull","decision","clients","suppliers","competitors","aiNotes"];
+let dossiers={};try{dossiers=JSON.parse(store("equity-dossiers-v12")||"{}");}catch(e){}
+const DEFAULT_PROMPTS={
+ "Anti-thèse":"Construis l'anti-thèse (bear case) la plus solide. Liste les hypothèses fragiles, des falsificateurs chiffrés et les points à vérifier dans les filings.",
+ "Business model sectoriel":"Analyse le business model dans son secteur : sources de revenus, structure de coûts, cyclicité, intensité capitalistique.",
+ "MOAT":"Évalue le MOAT : nature, preuves chiffrées, durabilité, menaces.",
+ "Philip Fisher":"Analyse la société selon les 15 points de Philip Fisher, en signalant les points non documentés.",
+ "CEO — The Outsiders":"Analyse le CEO et l'allocation du capital avec la grille de The Outsiders.",
+ "Thèse d'investissement":"Rédige la thèse d'investissement, les scénarios bear/base/bull et les conditions d'invalidation."};
+let prompts={...DEFAULT_PROMPTS};try{Object.assign(prompts,JSON.parse(store("equity-prompts-v12")||"{}"));}catch(e){}
+const dossierKey=()=>state.company?.ticker||"_general";
+function loadDossier(){const d=dossiers[dossierKey()]||{};DOSSIER_FIELDS.forEach(f=>document.getElementById(f).value=d[f]||"");document.getElementById("dossierName").textContent=state.company?.ticker||"notes générales (aucun ticker chargé)";}
+function saveDossier(){const d=dossiers[dossierKey()]={};DOSSIER_FIELDS.forEach(f=>d[f]=document.getElementById(f).value);d.updated=new Date().toISOString();store("equity-dossiers-v12",JSON.stringify(dossiers));}
+DOSSIER_FIELDS.forEach(f=>document.getElementById(f).addEventListener("input",saveDossier));
+function fillPrompts(){const s=document.getElementById("promptSelect");s.innerHTML=Object.keys(prompts).map(k=>`<option>${esc(k)}</option>`).join("");showPrompt();}
+function showPrompt(){document.getElementById("promptText").value=prompts[document.getElementById("promptSelect").value]||"";}
+function savePrompt(){const k=document.getElementById("promptSelect").value;prompts[k]=document.getElementById("promptText").value;store("equity-prompts-v12",JSON.stringify(prompts));}
+async function copyPrompt(){
+  savePrompt();const c=state.company||{},d=dossiers[dossierKey()]||{},pct=v=>v==null?"n.d.":(v*100).toFixed(1)+" %",L=state.ltm||{},m=state.market||{};
+  const lines=[prompts[document.getElementById("promptSelect").value],"",`Société : ${c.name||"?"} (${c.ticker||"?"})`,
+   `Données SEC sur 12 mois (LTM) au ${L.end||"n.d."} : CA ${fmt(L.revenue,"money")} (${pct(L.revenue_yoy)} sur un an), marge brute ${pct(L.gross_margin)}, marge op. ${pct(L.operating_margin)}, marge nette ${pct(L.net_margin)}, FCF ${fmt(L.fcf,"money")} (${pct(L.fcf_margin)}).`,
+   `Multiples actuels : P/E ${fmt(m.pe_ltm)}, P/FCF ${fmt(m.p_fcf)}, P/OCF ${fmt(m.p_ocf)}, EV/EBIT ${fmt(m.ev_ebit)}.`,
+   "Exercices : "+(state.history||[]).slice(0,5).map(h=>`${h.year} CA ${fmt(h.revenue,"money")}, marge op. ${pct(h.operating_margin)}, FCF ${fmt(h.fcf,"money")}`).join(" | "),""];
+  [["thesis","Ma thèse"],["falsifiers","Mes falsificateurs"],["bear","Bear"],["base","Base"],["bull","Bull"],["aiNotes","Analyses précédentes"]].forEach(([k,t])=>{if(d[k])lines.push(`## ${t}`,d[k],"");});
+  lines.push("Sépare les faits (avec leur source) des hypothèses et signale toute donnée manquante.");
+  const text=lines.join("\n");
+  try{await navigator.clipboard.writeText(text);alert("Prompt copié. Colle-le dans ton projet Claude ou ton Gem Gemini.");}catch(e){document.getElementById("promptText").value=text;}
+}
+async function importNotes(input){const f=input.files[0];if(!f)return;const a=document.getElementById("aiNotes");a.value+=`${a.value?"\n\n":""}--- ${f.name} (${new Date().toLocaleDateString("fr-FR")}) ---\n${await f.text()}`;saveDossier();input.value="";}
+function exportDossiers(){const a=document.createElement("a");a.href=URL.createObjectURL(new Blob([JSON.stringify({dossiers,prompts},null,2)],{type:"application/json"}));a.download="equity-dossiers.json";a.click();}
+async function importDossiers(input){try{const j=JSON.parse(await input.files[0].text());Object.assign(dossiers,j.dossiers||{});Object.assign(prompts,j.prompts||{});store("equity-dossiers-v12",JSON.stringify(dossiers));store("equity-prompts-v12",JSON.stringify(prompts));loadDossier();fillPrompts();}catch(e){alert("Fichier de sauvegarde illisible.");}input.value="";}
+
+/* ───────── V12 : import Google Sheet ───────── */
+async function syncGoogleSheet(){
+  const status=document.getElementById("forecastImportStatus"),url=document.getElementById("sheetUrl").value.trim(),token=document.getElementById("sheetToken").value;
+  status.textContent="Synchronisation de la feuille…";store("eq-sheet-url",url);
+  try{const r=await fetch(API+"/api/forecasts/sheet",{method:"POST",headers:{"Content-Type":"application/json","X-App-Token":token},body:JSON.stringify({url})});
+    const data=await r.json();if(!r.ok)throw new Error(data.detail||"Synchronisation impossible");
+    forecastBook=data.companies||{};forecastFilename=data.filename;store("equity-forecast-book-v1",JSON.stringify(forecastBook));store("equity-forecast-filename-v1",forecastFilename);
+    renderForecasts();status.textContent=`${data.company_count} sociétés synchronisées le ${new Date().toLocaleString("fr-FR")}.`;
+  }catch(e){status.textContent="Erreur : "+e.message;}
+}
+
+fillPrompts();loadDossier();document.getElementById("sheetUrl").value=store("eq-sheet-url")||"";showTab("overview");renderForecasts();
 function openKoyfin(){window.open("https://app.koyfin.com/chart","_blank")}
 function exportPackage(){const b=new Blob([JSON.stringify(state,null,2)],{type:"application/json"}),a=document.createElement("a");a.href=URL.createObjectURL(b);a.download=`equity-analysis-${state.company?.ticker||"unknown"}.json`;a.click();URL.revokeObjectURL(a.href)}
 </script>

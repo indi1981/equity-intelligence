@@ -1,6 +1,6 @@
 
 """
-Equity Intelligence v2 — SEC/XBRL backend
+Equity Intelligence V12 — SEC/XBRL backend
 Usage:
   pip install fastapi uvicorn requests
   set SEC_USER_AGENT="Your Name your@email.com"
@@ -11,21 +11,21 @@ It resolves ticker -> CIK -> submissions -> recent filings -> companyfacts -> no
 No market-data or consensus estimates are fabricated here.
 """
 
-import os, re, math, json
+import os, re, math, json, bisect, time, hmac
 try:
     from dotenv import load_dotenv
     load_dotenv()
 except ImportError:
     pass
-from datetime import datetime, timezone
+from datetime import datetime, timezone, date, timedelta
 from typing import Any, Dict, List, Optional
 import requests
 from io import BytesIO
-from fastapi import FastAPI, HTTPException, UploadFile, File
+from fastapi import FastAPI, HTTPException, UploadFile, File, Header, Body
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 
-APP = FastAPI(title="Equity Intelligence SEC Engine", version="0.4")
+APP = FastAPI(title="Equity Intelligence SEC Engine", version="12.0")
 app = APP
 APP.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
@@ -39,21 +39,21 @@ SUB_URL = "https://data.sec.gov/submissions/CIK{cik}.json"
 FACTS_URL = "https://data.sec.gov/api/xbrl/companyfacts/CIK{cik}.json"
 
 STANDARD_TAGS = {
-    "revenue":["Revenues","RevenueFromContractWithCustomerExcludingAssessedTax","SalesRevenueNet"],
+    "revenue":["RevenueFromContractWithCustomerExcludingAssessedTax","Revenues","SalesRevenueNet","RevenueFromContractWithCustomerIncludingAssessedTax","Revenue"],
+    "cost_of_revenue":["CostOfRevenue","CostOfGoodsAndServicesSold","CostOfGoodsSold","CostOfSales"],
     "gross_profit":["GrossProfit"],
-    "operating_income":["OperatingIncomeLoss"],
-    "net_income":["NetIncomeLoss"],
-    "cfo":["NetCashProvidedByUsedInOperatingActivities"],
-    "capex":["PaymentsToAcquirePropertyPlantAndEquipment","PaymentsToAcquireProductiveAssets"],
-    "assets":["Assets"],
-    "cash":["CashAndCashEquivalentsAtCarryingValue","CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents"],
-    "equity":["StockholdersEquity","StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest"],
-    "current_debt":["ShortTermBorrowings","LongTermDebtCurrent","LongTermDebtAndFinanceLeaseObligationsCurrent"],
-    "noncurrent_debt":["LongTermDebtNoncurrent","LongTermDebtAndFinanceLeaseObligationsNoncurrent"],
-    "da":["DepreciationDepletionAndAmortization","DepreciationDepletionAndAmortizationPropertyPlantAndEquipment"],
+    "operating_income":["OperatingIncomeLoss","ProfitLossFromOperatingActivities"],
+    "net_income":["NetIncomeLoss","ProfitLossAttributableToOwnersOfParent","ProfitLoss"],
+    "cfo":["NetCashProvidedByUsedInOperatingActivities","NetCashProvidedByUsedInOperatingActivitiesContinuingOperations","CashFlowsFromUsedInOperatingActivities"],
+    "capex":["PaymentsToAcquirePropertyPlantAndEquipment","PaymentsToAcquireProductiveAssets","PurchaseOfPropertyPlantAndEquipmentClassifiedAsInvestingActivities"],
+    "da":["DepreciationDepletionAndAmortization","DepreciationAmortizationAndAccretionNet","DepreciationAndAmortization"],
     "rpo":["RevenueRemainingPerformanceObligation"],
     "rpo_current":["RevenueRemainingPerformanceObligationExpectedToBeRecognizedInNextTwelveMonths"]
 }
+CASH_TAGS = ["CashAndCashEquivalentsAtCarryingValue","CashAndCashEquivalents","CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents"]
+BALANCE_TAGS = CASH_TAGS + ["Assets","StockholdersEquity","StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest","Equity",
+    "DebtCurrent","ShortTermBorrowings","CommercialPaper","LongTermDebtCurrent","LongTermDebtAndCapitalLeaseObligationsCurrent",
+    "LongTermDebtNoncurrent","LongTermDebtAndCapitalLeaseObligations","NoncurrentBorrowings","LongTermDebt"]
 
 def sec_get(url):
     import time
@@ -74,13 +74,6 @@ def to_float(v):
     except Exception:
         return None
 
-def pick_unit(units: Dict[str, Any], preferred=("USD","shares","USD/shares")):
-    for u in preferred:
-        if u in units: return u, units[u]
-    if units:
-        u=next(iter(units)); return u,units[u]
-    return None,[]
-
 def find_concepts(facts, metric):
     out=[]
     taxonomy_order=["us-gaap","ifrs-full"]
@@ -95,474 +88,289 @@ def quality_source(source_id, source_name, filing_url=None, accession=None):
     return dict(sourceId=source_id,source_name=source_name,filing_url=filing_url,accession=accession,
                 retrieved_at=datetime.now(timezone.utc).isoformat())
 
-def select_duration_fact(arr, forms=("10-K","10-Q"), annual=False):
-    candidates=[]
-    for x in arr:
-        if x.get("form") not in forms: continue
-        val=to_float(x.get("val"))
-        if val is None or not x.get("end"): continue
-        start=x.get("start")
-        if not start: continue
-        try:
-            days=(datetime.fromisoformat(x["end"])-datetime.fromisoformat(start)).days
-        except Exception: continue
-        if annual:
-            if 320<=days<=410 and x.get("form")=="10-K": candidates.append(x)
-        else:
-            if 60<=days<=110: candidates.append(x)
-    candidates.sort(key=lambda x:(x.get("end",""), x.get("filed","")), reverse=True)
-    return candidates
+# ───────────────────────── Moteur LTM V12 ─────────────────────────
+# Règle n°1 : dans companyfacts, fy/fp décrivent le DOCUMENT déposé, pas la période du chiffre.
+# Une période est donc identifiée uniquement par ses dates (start, end).
+# Règle n°2 : à une date D, on n'utilise que les versions déposées (filed) au plus tard à D.
+FORMS = {"10-K","10-Q","20-F","40-F","6-K","10-K/A","10-Q/A","20-F/A","40-F/A"}
+FLOW_METRICS = ["revenue","cost_of_revenue","gross_profit","operating_income","net_income","cfo","capex","da"]
 
-def annual_history(facts, metric):
-    concepts=find_concepts(facts,metric)
-    best={}
-    for tax,tag,meta in concepts:
-        unit, arr=pick_unit(meta.get("units",{}),preferred=("USD",))
-        for x in select_duration_fact(arr,annual=True):
-            year=x["end"][:4]
-            if year not in best:
-                best[year]=(to_float(x["val"]),tax,tag,x)
-    return best
+def _d(s): return date.fromisoformat(s[:10])
+def _days(a, b): return (_d(b) - _d(a)).days
 
-def latest_annual(facts,metric):
-    h=annual_history(facts,metric)
-    if not h:return None
-    year=max(h)
-    val,tax,tag,x=h[year]
-    return dict(value=val,year=year,taxonomy=tax,tag=tag,form=x.get("form"),period_end=x.get("end"),
-                filing_date=x.get("filed"),fy=x.get("fy"),fp=x.get("fp"))
+def reporting_currency(facts):
+    for tax in ("us-gaap","ifrs-full"):
+        group = facts.get("facts",{}).get(tax,{})
+        for tag in STANDARD_TAGS["net_income"] + STANDARD_TAGS["revenue"]:
+            units = group.get(tag,{}).get("units",{})
+            if "USD" in units: return "USD"
+            if units: return next(iter(units))
+    return None
 
-def latest_quarter(facts,metric):
-    concepts=find_concepts(facts,metric)
-    candidates=[]
-    for tax,tag,meta in concepts:
-        unit,arr=pick_unit(meta.get("units",{}),preferred=("USD",))
-        for x in select_duration_fact(arr,forms=("10-Q","10-K"),annual=False):
-            val=to_float(x.get("val"))
-            if val is not None:candidates.append((x.get("end",""),val,tax,tag,x))
-    if not candidates:return None
-    candidates.sort(reverse=True,key=lambda z:z[0])
-    end,val,tax,tag,x=candidates[0]
-    return dict(value=val,taxonomy=tax,tag=tag,form=x.get("form"),period_start=x.get("start"),period_end=end,
-                filing_date=x.get("filed"),fy=x.get("fy"),fp=x.get("fp"))
-
-def latest_instant(facts,metric):
-    concepts=find_concepts(facts,metric)
-    candidates=[]
-    for tax,tag,meta in concepts:
-        unit,arr=pick_unit(meta.get("units",{}),preferred=("USD",))
-        for x in arr:
-            if x.get("form") not in ("10-K","10-Q","20-F","40-F"): continue
-            v=to_float(x.get("val"))
-            if v is not None and x.get("end"):candidates.append((x.get("end",""),v,tax,tag,x))
-    if not candidates:return None
-    candidates.sort(reverse=True,key=lambda z:z[0])
-    end,val,tax,tag,x=candidates[0]
-    return dict(value=val,taxonomy=tax,tag=tag,form=x.get("form"),period_end=end,filing_date=x.get("filed"),fy=x.get("fy"),fp=x.get("fp"))
-
-def source_for(cik,filing_meta):
-    acc=filing_meta.get("accessionNumber")
-    doc=filing_meta.get("primaryDocument")
-    url=f"https://www.sec.gov/Archives/edgar/data/{int(cik)}/{acc.replace('-','')}/{doc}" if acc and doc else None
-    return quality_source(f"sec:{cik}:{acc or ''}", "SEC EDGAR", url, acc)
-
-def _fact_candidates(facts, metric):
-    """Return normalized duration facts for a metric, across US-GAAP/IFRS concepts."""
-    out=[]
-    for tax,tag,meta in find_concepts(facts,metric):
-        units=meta.get("units",{})
-        unit_name = "USD" if "USD" in units else ("shares" if "shares" in units else next(iter(units),None))
-        if not unit_name:
-            continue
-        for x in units.get(unit_name,[]):
-            if x.get("form") not in ("10-Q","10-K","20-F","40-F"):
-                continue
-            if not x.get("start") or not x.get("end"):
-                continue
-            try:
-                days=(datetime.fromisoformat(x["end"])-datetime.fromisoformat(x["start"])).days
-            except Exception:
-                continue
-            v=to_float(x.get("val"))
-            if v is None:
-                continue
-            out.append({"value":v,"taxonomy":tax,"tag":tag,"unit":unit_name,"days":days,**x})
+def extract_versions(facts, tags, unit="USD", instant=False):
+    """{(start, end): [versions]} ; prio = rang du tag dans la liste (0 = préféré)."""
+    out = {}
+    for tax in ("dei","us-gaap","ifrs-full"):
+        group = facts.get("facts",{}).get(tax,{})
+        for prio, tag in enumerate(tags):
+            for x in group.get(tag,{}).get("units",{}).get(unit,[]):
+                v = to_float(x.get("val")); end = x.get("end"); start = x.get("start")
+                if v is None or not end or not x.get("filed") or x.get("form") not in FORMS: continue
+                if instant != (start is None): continue
+                out.setdefault((start,end),[]).append({"value":v,"start":start,"end":end,"filed":x["filed"],
+                    "form":x.get("form"),"accn":x.get("accn"),"tag":tag,"taxonomy":tax,"unit":unit,"prio":prio})
     return out
 
-def _best_filing_fact(cands, fy=None, fp=None, min_days=0, max_days=999):
-    pool=[x for x in cands if min_days<=x.get("days",0)<=max_days]
-    if fy is not None:
-        pool=[x for x in pool if x.get("fy") in (fy,str(fy))]
-    if fp is not None:
-        pool=[x for x in pool if str(x.get("fp","")).upper()==str(fp).upper()]
-    if not pool:
-        return None
-    # Prefer the latest filing, then 10-Q over 10-K for quarterly observations.
-    pool.sort(key=lambda x:(x.get("filed","") or "", 1 if x.get("form")=="10-Q" else 0, x.get("end","") or ""), reverse=True)
-    return pool[0]
-
-def _fiscal_years_for_metric(facts, metric):
-    """Build quarter values without confusing calendar quarters with fiscal quarters.
-
-    Priority:
-      1) direct 3-month Q1/Q2/Q3 facts from 10-Q;
-      2) YTD facts for Q2/Q3 when a direct quarter is absent;
-      3) Q4 = annual FY minus Q1-Q2-Q3.
-    """
-    cands=_fact_candidates(facts,metric)
-    years={}
-    # Annual FY facts.
-    for x in cands:
-        if x.get("form") not in ("10-K","20-F","40-F"):
-            continue
-        if str(x.get("fp","")).upper()!="FY":
-            continue
-        if 320<=x.get("days",0)<=410:
-            fy=x.get("fy")
-            if fy is None: fy=x.get("end","")[:4]
-            key=str(fy)
-            old=years.setdefault(key,{}).get("annual")
-            if old is None or (x.get("filed","") or "")>(old.get("filed","") or ""):
-                years[key]["annual"]=x
-    # Direct quarterly facts from 10-Q. 70-120 days tolerates 52/53-week calendars.
-    for q in ("Q1","Q2","Q3"):
-        for x in cands:
-            if x.get("form") not in ("10-Q","20-F","40-F"):
-                continue
-            if str(x.get("fp","")).upper()!=q:
-                continue
-            if 70<=x.get("days",0)<=120:
-                fy=x.get("fy")
-                if fy is None: fy=x.get("end","")[:4]
-                key=str(fy)
-                old=years.setdefault(key,{}).get(q)
-                if old is None or (x.get("filed","") or "")>(old.get("filed","") or ""):
-                    years[key][q]=x
-    # YTD fallbacks: Q2 is H1 minus Q1, Q3 is M9 minus H1.
-    for label,lo,hi in (("Q2",150,220),("Q3",230,310)):
-        for x in cands:
-            if x.get("form") not in ("10-Q","20-F","40-F"):
-                continue
-            if str(x.get("fp","")).upper()!=label:
-                continue
-            if lo<=x.get("days",0)<=hi:
-                fy=x.get("fy")
-                if fy is None: fy=x.get("end","")[:4]
-                key=str(fy)
-                years.setdefault(key,{}).setdefault("ytd",{})[label]=x
-    return years
-
-def _quarterly_metric(facts, metric):
-    """Return fiscal quarterly values for one metric, with provenance."""
-    years=_fiscal_years_for_metric(facts,metric)
-    out=[]
-    for fy,rec in years.items():
-        qvals={}
-        # Q1/Q2/Q3 direct.
-        for q in ("Q1","Q2","Q3"):
-            if rec.get(q):
-                qvals[q]=rec[q]
-        # Q2/Q3 from YTD only if direct quarter is unavailable.
-        ytd=rec.get("ytd",{})
-        if "Q2" not in qvals and ytd.get("Q2") and qvals.get("Q1"):
-            qvals["Q2"]={**ytd["Q2"],"value":ytd["Q2"]["value"]-qvals["Q1"]["value"],"method":"YTD 6 mois - Q1"}
-        if "Q3" not in qvals and ytd.get("Q3"):
-            h1 = ytd.get("Q2")
-            if h1 and ytd["Q3"]:
-                base_h1 = h1["value"]
-                qvals["Q3"]={**ytd["Q3"],"value":ytd["Q3"]["value"]-base_h1,"method":"YTD 9 mois - YTD 6 mois"}
-        # Q4 from FY annual less Q1-Q3. This is deliberately used for all duration metrics.
-        if rec.get("annual") and all(q in qvals for q in ("Q1","Q2","Q3")):
-            a=rec["annual"]
-            qvals["Q4"]={**a,"value":a["value"]-qvals["Q1"]["value"]-qvals["Q2"]["value"]-qvals["Q3"]["value"],"method":"FY annuel - Q1 - Q2 - Q3"}
-        for q,x in qvals.items():
-            if x.get("value") is None: continue
-            out.append({"fy":int(fy) if str(fy).isdigit() else fy,"quarter":q,"value":x["value"],
-                        "period_start":x.get("start"),"period_end":x.get("end"),"filed":x.get("filed"),
-                        "form":x.get("form"),"taxonomy":x.get("taxonomy"),"tag":x.get("tag"),
-                        "unit":x.get("unit"),"method":x.get("method","Direct 3 mois XBRL")})
-    out.sort(key=lambda z:(z.get("period_end") or "",z.get("quarter") or ""))
+def snapshot(versions, asof):
+    """Meilleure version connue à la date asof : tag prioritaire, puis dépôt le plus récent."""
+    out = {}
+    for key, rows in versions.items():
+        known = [r for r in rows if r["filed"] <= asof]
+        if known:
+            out[key] = max(known, key=lambda r:(-r["prio"], r["filed"]))
     return out
 
-def build_quarterly(facts):
-    metrics=["revenue","gross_profit","operating_income","net_income","cfo","capex","da"]
-    by_metric={m:_quarterly_metric(facts,m) for m in metrics}
-    keys={}
-    for m,rows in by_metric.items():
-        for r in rows:
-            key=(str(r.get("fy")),r.get("quarter"))
-            z=keys.setdefault(key,{"fy":r.get("fy"),"quarter":r.get("quarter"),"period_end":r.get("period_end"),"period_start":r.get("period_start")})
-            z[m]=r.get("value")
-            z.setdefault("provenance",{})[m]=r
-    rows=list(keys.values())
-    rows.sort(key=lambda z:(z.get("period_end") or "",str(z.get("quarter"))))
-    # Only display periods where revenue exists; other metrics may be missing for some issuers.
-    rows=[r for r in rows if r.get("revenue") is not None]
-    for i,r in enumerate(rows):
-        if r.get("capex") is not None: r["capex"]=abs(r["capex"])
-        if r.get("cfo") is not None and r.get("capex") is not None:
-            r["fcf"]=r["cfo"]-r["capex"]
-        if r.get("gross_profit") is not None and r.get("revenue"):
-            r["gross_margin"]=r["gross_profit"]/r["revenue"]
-        if r.get("operating_income") is not None and r.get("revenue"):
-            r["operating_margin"]=r["operating_income"]/r["revenue"]
-        if r.get("net_income") is not None and r.get("revenue"):
-            r["net_margin"]=r["net_income"]/r["revenue"]
-        if r.get("fcf") is not None and r.get("revenue"):
-            r["fcf_margin"]=r["fcf"]/r["revenue"]
-        if r.get("cfo") is not None and r.get("revenue"):
-            r["cfo_margin"]=r["cfo"]/r["revenue"]
-        if r.get("fcf") is not None and r.get("net_income") not in (None,0):
-            r["fcf_conversion"]=r["fcf"]/r["net_income"]
-        if i>0 and rows[i-1].get("revenue") not in (None,0):
-            r["revenue_qoq"]=r["revenue"]/rows[i-1]["revenue"]-1
-        if i>=4 and rows[i-4].get("revenue") not in (None,0):
-            r["revenue_yoy"]=r["revenue"]/rows[i-4]["revenue"]-1
+def quarters_from(snap):
+    """Chiffres « Three Months Ended » : publiés directement, sinon dérivés des cumuls (6M-3M, 9M-6M, 12M-9M)."""
+    quarters, by_start = {}, {}
+    for (start,end), r in snap.items():
+        days = _days(start,end)
+        by_start.setdefault(start,[]).append(r)
+        if 70 <= days <= 125:
+            old = quarters.get(end)
+            if old is None or r["filed"] > old["filed"]:
+                quarters[end] = {**r,"days":days,"method":"3M publié (Three Months Ended)"}
+    for start, rows in by_start.items():
+        rows.sort(key=lambda r:r["end"])
+        for prev, cur in zip(rows, rows[1:]):
+            gap = _days(prev["end"],cur["end"])
+            if 70 <= gap <= 125 and cur["end"] not in quarters:
+                quarters[cur["end"]] = {**cur,"value":cur["value"]-prev["value"],"days":gap,
+                    "start":(_d(prev["end"])+timedelta(days=1)).isoformat(),
+                    "filed":max(cur["filed"],prev["filed"]),"method":"3M dérivé (cumul − cumul précédent)"}
+    # Q4 = exercice − 3 trimestres, quand aucun cumul 9M n'est publié
+    for (start,end), a in snap.items():
+        if not 340 <= _days(start,end) <= 385 or end in quarters: continue
+        inside = sorted((q for e,q in quarters.items() if start < e < end and q["start"] >= start), key=lambda q:q["end"])
+        if len(inside) == 3 and 70 <= _days(inside[-1]["end"],end) <= 125:
+            quarters[end] = {**a,"value":a["value"]-sum(q["value"] for q in inside),"days":_days(inside[-1]["end"],end),
+                "start":(_d(inside[-1]["end"])+timedelta(days=1)).isoformat(),
+                "filed":max([a["filed"]]+[q["filed"] for q in inside]),"method":"3M dérivé (FY − Q1 − Q2 − Q3)"}
+    return quarters
+
+def annuals_from(snap):
+    out = {}
+    for (start,end), r in snap.items():
+        if 340 <= _days(start,end) <= 385:
+            if end not in out or r["filed"] > out[end]["filed"]:
+                out[end] = {**r,"days":_days(start,end)}
+    return out
+
+def ltm_at(quarters, annuals, end):
+    """12 mois se terminant à `end` : exercice publié, sinon 4 trimestres strictement consécutifs."""
+    if end in annuals:
+        return {"value":annuals[end]["value"],"basis":"FY_12M","method":"Exercice publié (Twelve Months Ended)"}
+    ends = sorted(e for e in quarters if e <= end)[-4:]
+    if len(ends) != 4 or ends[-1] != end: return None
+    if any(not 70 <= _days(a,b) <= 125 for a,b in zip(ends,ends[1:])): return None
+    return {"value":sum(quarters[e]["value"] for e in ends),"basis":"LTM_4Q","method":"Somme de 4 × Three Months Ended"}
+
+class Model:
+    def __init__(self, facts):
+        self.facts = facts
+        self.currency = reporting_currency(facts)
+        self.flows = {m:extract_versions(facts, STANDARD_TAGS[m]) for m in FLOW_METRICS}
+        self.inst = {t:extract_versions(facts,[t],instant=True) for t in BALANCE_TAGS}
+        self.shares = [
+            ("actions en circulation (page de garde)", extract_versions(facts,["EntityCommonStockSharesOutstanding"],"shares",True)),
+            ("actions en circulation (bilan)", extract_versions(facts,["CommonStockSharesOutstanding"],"shares",True)),
+        ]
+        self.diluted = extract_versions(facts,["WeightedAverageNumberOfDilutedSharesOutstanding",
+                                               "AdjustedWeightedAverageShares"],"shares")
+        self.filing_dates = sorted({r["filed"] for vs in self.flows.values() for rows in vs.values() for r in rows})
+
+    def state(self, asof):
+        q, a = {}, {}
+        for m in FLOW_METRICS:
+            s = snapshot(self.flows[m], asof)
+            q[m], a[m] = quarters_from(s), annuals_from(s)
+        ref = max((e for m in ("net_income","revenue") for e in list(q[m])+list(a[m])), default=None)
+        ltm = {}
+        if ref:
+            for m in FLOW_METRICS:
+                x = ltm_at(q[m], a[m], ref)
+                if x: ltm[m] = x
+            if "gross_profit" not in ltm and {"revenue","cost_of_revenue"} <= ltm.keys():
+                ltm["gross_profit"] = {**ltm["revenue"],"value":ltm["revenue"]["value"]-ltm["cost_of_revenue"]["value"]}
+        return {"q":q,"a":a,"end":ref,"ltm":{k:v["value"] for k,v in ltm.items()},"meta":ltm}
+
+    def balance(self, asof):
+        snaps = {t:{e:r for (_,e),r in snapshot(v,asof).items()} for t,v in self.inst.items()}
+        cash_rows = {}
+        for t in reversed(CASH_TAGS): cash_rows.update(snaps[t])
+        if not cash_rows: return {"end":None,"cash":None,"debt":None}
+        end = max(cash_rows)
+        def first(*tags):
+            for t in tags:
+                if end in snaps[t]: return snaps[t][end]["value"]
+            return None
+        current = first("DebtCurrent")
+        if current is None:
+            parts = [first("ShortTermBorrowings","CommercialPaper"),
+                     first("LongTermDebtCurrent","LongTermDebtAndCapitalLeaseObligationsCurrent")]
+            current = sum(p for p in parts if p is not None) if any(p is not None for p in parts) else None
+        noncurrent = first("LongTermDebtNoncurrent","LongTermDebtAndCapitalLeaseObligations","NoncurrentBorrowings")
+        if noncurrent is None:
+            total = first("LongTermDebt")
+            if total is not None:
+                noncurrent = total - (first("LongTermDebtCurrent") or 0)
+        debt = None if current is None and noncurrent is None else (current or 0)+(noncurrent or 0)
+        return {"end":end,"cash":cash_rows[end]["value"],"debt":debt}
+
+    def share_count(self, asof, factor, annual_filer=False):
+        """Nombre d'actions connu à asof, exprimé dans la base de split des cours actuels."""
+        limit = 460 if annual_filer else 200
+        def latest(vs):
+            rows = [r for r in snapshot(vs,asof).values() if r["end"] <= asof and r["value"] > 0]
+            if not rows: return None
+            r = max(rows, key=lambda r:(r["end"], r["filed"], -_days(r["start"],r["end"]) if r["start"] else 0))
+            if _days(r["end"],asof) > limit: return None
+            return r["value"]*factor(r["filed"])
+        diluted = latest(self.diluted)
+        for label, vs in self.shares:
+            n = latest(vs)
+            # garde-fou sociétés multi-classes : une seule classe publiée = chiffre très inférieur au dilué
+            if n and (not diluted or 0.7 <= n/diluted <= 1.4): return n, label
+        return (diluted, "moyenne diluée (proxy)") if diluted else (None, None)
+
+def multiples_from(price, shares, ltm, bal):
+    cap = price*shares if price and shares else None
+    ev = cap+bal["debt"]-bal["cash"] if cap and bal["debt"] is not None and bal["cash"] is not None else None
+    fcf = ltm["cfo"]-abs(ltm["capex"]) if "cfo" in ltm and "capex" in ltm else None
+    ebitda = ltm["operating_income"]+ltm["da"] if "operating_income" in ltm and "da" in ltm else None
+    div = lambda a,b: a/b if a is not None and b is not None and b > 0 else None
+    return cap, ev, {"p_e":div(cap,ltm.get("net_income")), "p_fcf":div(cap,fcf), "p_ocf":div(cap,ltm.get("cfo")),
+                     "ev_ebit":div(ev,ltm.get("operating_income")), "ev_ebitda":div(ev,ebitda)}
+
+def split_factor_fn(prices):
+    """facteur(date) = cours brut / cours ajusté des splits, à la dernière séance connue."""
+    days = [p["date"] for p in prices]
+    def factor(day):
+        if not days: return 1.0
+        i = max(bisect.bisect_right(days,day)-1, 0)
+        p = prices[i]
+        f = (p.get("raw") or p["close"])/p["close"]
+        return 1.0 if abs(f-1) < 0.02 else round(f,3)
+    return factor
+
+def calculate_daily_multiples(prices, model):
+    if model.currency != "USD": return []
+    factor = split_factor_fn(prices)
+    cache, out = {}, []
+    for p in prices:
+        day, price = p["date"], p["close"]
+        i = bisect.bisect_right(model.filing_dates, day)
+        if not i: continue
+        key = model.filing_dates[i-1]
+        if key not in cache: cache[key] = (model.state(key), model.balance(key))
+        st, bal = cache[key]
+        if not st["end"]: continue
+        meta = st["meta"].get("net_income") or st["meta"].get("revenue")
+        annual_filer = not st["q"]["net_income"]
+        stale = _days(st["end"],day) > (500 if annual_filer else 200)
+        shares, src = model.share_count(day, factor, annual_filer)
+        cap, ev, mult = multiples_from(price, shares, {} if stale else st["ltm"], bal)
+        out.append({"date":day,"price":price,"market_cap":cap,"enterprise_value":ev,"multiples":mult,
+                    "ltm_end":None if stale else st["end"],"ltm_basis":meta["basis"] if meta and not stale else None,
+                    "balance_end":bal["end"],"share_source":src})
+    return out
+
+def fiscal_label(end, fy_ends):
+    """(exercice, trimestre) déduits des dates de clôture annuelle."""
+    e = _d(end)
+    later = [_d(x) for x in fy_ends if _d(x) >= e-timedelta(days=10)]
+    if later: fye = min(later)
+    elif fy_ends:
+        fye = _d(max(fy_ends))
+        while fye < e-timedelta(days=10): fye += timedelta(days=365)
+    else: fye = date(e.year,12,31)
+    q = 4-round(max((fye-e).days,0)/91.3)
+    return fye.year, f"Q{min(max(q,1),4)}"
+
+def year_before(end, ends):
+    """Clôture située environ un an avant `end` (tolère les calendriers 52/53 semaines)."""
+    c = [x for x in ends if 345 <= _days(x,end) <= 385]
+    return min(c, key=lambda x:abs(_days(x,end)-365)) if c else None
+
+def add_margins(r):
+    rev = r.get("revenue")
+    if r.get("capex") is not None: r["capex"] = abs(r["capex"])
+    if r.get("cfo") is not None and r.get("capex") is not None: r["fcf"] = r["cfo"]-r["capex"]
+    if r.get("gross_profit") is None and rev is not None and r.get("cost_of_revenue") is not None:
+        r["gross_profit"] = rev-r["cost_of_revenue"]
+    if rev and rev > 0:
+        for name, src in (("gross_margin","gross_profit"),("operating_margin","operating_income"),
+                          ("net_margin","net_income"),("fcf_margin","fcf"),("cfo_margin","cfo")):
+            r[name] = r[src]/rev if r.get(src) is not None else None
+    if r.get("fcf") is not None and (r.get("net_income") or 0) > 0:
+        r["fcf_conversion"] = r["fcf"]/r["net_income"]
+    return r
+
+def build_quarterly(model, st):
+    q = st["q"]; fy_ends = list(st["a"]["revenue"]) or list(st["a"]["net_income"])
+    ends = sorted(set(q["revenue"]) | set(q["net_income"]))
+    eps = {}
+    for (start,end), r in snapshot(extract_versions(model.facts,["EarningsPerShareDiluted"],"USD/shares"),"9999").items():
+        if 70 <= _days(start,end) <= 125: eps[end] = r["value"]
+    rows = []
+    for end in ends:
+        fy, label = fiscal_label(end, fy_ends)
+        r = {"fy":fy,"quarter":label,"period_end":end,"provenance":{}}
+        for m in FLOW_METRICS:
+            x = q[m].get(end)
+            if x:
+                r[m] = x["value"]; r.setdefault("period_start",x["start"])
+                r["provenance"][m] = {k:x[k] for k in ("method","filed","form","tag","days","unit")}
+        if end in eps: r["eps_diluted"] = eps[end]
+        rows.append(add_margins(r))
+    by_end = {r["period_end"]:r for r in rows}
+    for i, r in enumerate(rows):
+        prior = year_before(r["period_end"], by_end)
+        if prior and by_end[prior].get("revenue") and r.get("revenue") is not None:
+            r["revenue_yoy"] = r["revenue"]/by_end[prior]["revenue"]-1
+        if i and rows[i-1].get("revenue") and r.get("revenue") is not None and 70 <= _days(rows[i-1]["period_end"],r["period_end"]) <= 125:
+            r["revenue_qoq"] = r["revenue"]/rows[i-1]["revenue"]-1
     return rows
 
-def _quarterly_shares(facts):
-    # Diluted weighted-average shares are an instant/weighted concept, not a flow to subtract.
-    concepts=[]
-    for tax in ["us-gaap","ifrs-full"]:
-        group=facts.get("facts",{}).get(tax,{})
-        for tag in ["WeightedAverageNumberOfDilutedSharesOutstanding","WeightedAverageNumberOfDilutedSharesOutstandingAdjustment"]:
-            if tag in group:
-                concepts.append((tax,tag,group[tag]))
-    out=[]
-    for tax,tag,meta in concepts:
-        for unit,arr in meta.get("units",{}).items():
-            for x in arr:
-                if x.get("form") not in ("10-Q","10-K"): continue
-                if not x.get("start") or not x.get("end"): continue
-                try: days=(datetime.fromisoformat(x["end"])-datetime.fromisoformat(x["start"])).days
-                except Exception: continue
-                if 70<=days<=410:
-                    v=to_float(x.get("val"))
-                    if v is not None: out.append({"value":v,"fy":x.get("fy"),"fp":x.get("fp"),"end":x.get("end"),"filed":x.get("filed"),"days":days,"taxonomy":tax,"tag":tag})
-    return out
+def build_annual(st, cik):
+    a = st["a"]; ends = sorted(set(a["revenue"]) | set(a["net_income"]))
+    rows = []
+    for end in ends[-11:]:
+        r = {"year":str(_d(end).year),"period_end":end}
+        for m in FLOW_METRICS:
+            if end in a[m]: r[m] = a[m][end]["value"]
+        x = a["revenue"].get(end) or a["net_income"].get(end)
+        r["source"] = {**source_of(cik,x),"period_end":end,"form":x["form"],"tag":x["tag"]}
+        rows.append(add_margins(r))
+    for i, r in enumerate(rows):
+        if i and rows[i-1].get("revenue") and r.get("revenue") is not None:
+            r["revenue_yoy"] = r["revenue"]/rows[i-1]["revenue"]-1
+    return list(reversed(rows))[:10]
 
-def _quarter_eps(facts):
-    tags=["EarningsPerShareDiluted"]
-    out=[]
-    for tax in ["us-gaap","ifrs-full"]:
-        group=facts.get("facts",{}).get(tax,{})
-        for tag in tags:
-            meta=group.get(tag)
-            if not meta: continue
-            for unit,arr in meta.get("units",{}).items():
-                for x in arr:
-                    if x.get("form") not in ("10-Q","10-K"): continue
-                    if not x.get("start") or not x.get("end"): continue
-                    try: days=(datetime.fromisoformat(x["end"])-datetime.fromisoformat(x["start"])).days
-                    except Exception: continue
-                    if 70<=days<=120:
-                        v=to_float(x.get("val"))
-                        if v is not None: out.append({"value":v,"fy":x.get("fy"),"fp":x.get("fp"),"end":x.get("end"),"filed":x.get("filed"),"taxonomy":tax,"tag":tag,"unit":unit})
-    out.sort(key=lambda x:(x.get("end") or "",x.get("filed") or ""),reverse=True)
-    return out
+def source_of(cik, x):
+    acc = x.get("accn")
+    url = f"https://www.sec.gov/Archives/edgar/data/{int(cik)}/{acc.replace('-','')}/" if acc else None
+    return quality_source(f"sec:{cik}:{acc or ''}","SEC EDGAR",url,acc)
 
+def period_label(start, end):
+    if not start: return f"Bilan au {end}"
+    days = _days(start,end)
+    for lo,hi,name in ((70,125,"3M · Three Months Ended"),(150,220,"6M cumulés"),(240,310,"9M cumulés"),(340,385,"12M · Twelve Months Ended")):
+        if lo <= days <= hi: return f"{name} {end}"
+    return f"{days} jours au {end}"
 
 TWELVEDATA_API_KEY = os.getenv("TWELVEDATA_API_KEY", "").strip()
 VALUATION_FUNDAMENTALS_CACHE = {}
-
-def _period_basis_meta(days: Optional[int], form: Optional[str], method: Optional[str] = None) -> Dict[str, Any]:
-    if method and "FY annuel" in method:
-        return {"period_basis": "DERIVED_Q4_3M", "period_label": "Three Months Ended (Q4 dérivé)", "days": days}
-    if days is not None and 320 <= days <= 415:
-        return {"period_basis": "12M_ENDED", "period_label": "Twelve Months Ended", "days": days}
-    if days is not None and 60 <= days <= 125:
-        return {"period_basis": "3M_ENDED", "period_label": "Three Months Ended", "days": days}
-    return {"period_basis": "OTHER", "period_label": "Période XBRL à vérifier", "days": days}
-
-
-def _ltm_from_4_quarters(ordered_quarters: List[Dict[str, Any]]):
-    if len(ordered_quarters) != 4:
-        return None, None
-    ends = [q.get("period_end") for q in ordered_quarters]
-    if any(not e for e in ends):
-        return None, None
-    try:
-        span = (datetime.fromisoformat(ends[-1][:10]) - datetime.fromisoformat(ends[0][:10])).days
-    except Exception:
-        return None, None
-    # Rejects gapped LTM windows where quarters are missing or non-contiguous.
-    if not (250 <= span <= 430):
-        return None, None
-    ltm: Dict[str, float] = {}
-    for metric in ("revenue", "net_income", "operating_income", "cfo", "capex"):
-        vals = [q["metrics"].get(metric) for q in ordered_quarters]
-        if any(v is None or not math.isfinite(float(v)) for v in vals):
-            return None, None
-        ltm[metric] = float(sum(vals))
-    ltm["fcf"] = ltm["cfo"] - ltm["capex"]
-    start_hint = ordered_quarters[0].get("period_start") or ends[0]
-    return ltm, {
-        "basis": "LTM_4Q_12M",
-        "label": "Twelve Months Ended (LTM)",
-        "start": start_hint,
-        "end": ends[-1],
-        "quarters_count": 4,
-    }
-
-
-def build_valuation_fundamentals(facts, quarterly):
-    """Keep filing date + period bounds beside each quarterly fact to prevent look-ahead bias."""
-    quarter_rows = []
-    for q in quarterly:
-        metrics = {}
-        for key in ("revenue", "net_income", "operating_income", "cfo", "capex"):
-            prov = (q.get("provenance") or {}).get(key) or {}
-            filed = prov.get("filed")
-            value = q.get(key)
-            if filed and value is not None:
-                metrics[key] = {
-                    "value": abs(value) if key == "capex" else value,
-                    "filed": filed,
-                    "period_start": q.get("period_start"),
-                    "period_end": q.get("period_end"),
-                    "basis": _period_basis_meta(prov.get("days"), prov.get("form"), prov.get("method")),
-                }
-        quarter_rows.append({
-            "fy": q.get("fy"),
-            "quarter": q.get("quarter"),
-            "period_start": q.get("period_start"),
-            "period_end": q.get("period_end"),
-            "metrics": metrics,
-        })
-
-    instant = {}
-    for key in ("cash", "current_debt", "noncurrent_debt"):
-        instant[key] = instant_metric_history(facts, key)
-
-    shares = []
-    for tax in ("dei", "us-gaap", "ifrs-full"):
-        group = facts.get("facts", {}).get(tax, {})
-        for tag in ("EntityCommonStockSharesOutstanding", "CommonStockSharesOutstanding"):
-            meta = group.get(tag)
-            if not meta:
-                continue
-            for unit, arr in meta.get("units", {}).items():
-                if unit != "shares":
-                    continue
-                for x in arr:
-                    filed = x.get("filed")
-                    end = x.get("end")
-                    value = to_float(x.get("val"))
-                    if filed and end and value and value > 0 and x.get("form") in ("10-K", "10-Q", "20-F", "40-F"):
-                        shares.append({"filed": filed, "period_end": end, "value": value, "tag": tag, "form": x.get("form")})
-
-    diluted_proxy = []
-    for x in _quarterly_shares(facts):
-        if x.get("filed") and x.get("end") and x.get("value") and x["value"] > 0:
-            diluted_proxy.append({
-                "filed": x["filed"],
-                "period_end": x["end"],
-                "value": x["value"],
-                "tag": x.get("tag"),
-                "form": None,
-                "proxy": True,
-            })
-
-    shares.sort(key=lambda x: (x.get("filed") or "", x.get("period_end") or ""))
-    diluted_proxy.sort(key=lambda x: (x.get("filed") or "", x.get("period_end") or ""))
-    return {"quarters": quarter_rows, "instant": instant, "shares": shares, "shares_proxy": diluted_proxy}
-
-
-def valuation_latest_asof(rows, date):
-    eligible = [
-        x for x in rows
-        if x.get("filed") and x["filed"] <= date and (x.get("period_end") or x.get("end") or "") <= date
-    ]
-    return max(eligible, key=lambda x: (x.get("period_end") or x.get("end") or "", x.get("filed") or ""), default=None)
-
-
-def calculate_daily_multiples(prices, fundamentals):
-    quarters = fundamentals.get("quarters", [])
-    instant = fundamentals.get("instant", {})
-    shares = fundamentals.get("shares", [])
-    shares_proxy = fundamentals.get("shares_proxy", [])
-    out = []
-
-    for p in prices:
-        day = p.get("date")
-        price = p.get("close")
-        if not day or not price or price <= 0:
-            continue
-
-        available = {}
-        for q in quarters:
-            key = (str(q.get("fy")), str(q.get("quarter")))
-            vals = {}
-            for metric, item in (q.get("metrics") or {}).items():
-                if item.get("filed") and item["filed"] <= day:
-                    vals[metric] = item.get("value")
-            if vals:
-                available[key] = {
-                    "period_start": q.get("period_start"),
-                    "period_end": q.get("period_end"),
-                    "metrics": vals,
-                }
-
-        ordered = sorted(available.values(), key=lambda x: x.get("period_end") or "")[-4:]
-        ltm, ltm_window = _ltm_from_4_quarters(ordered)
-
-        sh = valuation_latest_asof(shares, day) or valuation_latest_asof(shares_proxy, day)
-        share_count = sh.get("value") if sh else None
-        market_cap = price * share_count if share_count else None
-
-        bal = {}
-        for key, rows in instant.items():
-            item = valuation_latest_asof(rows, day)
-            bal[key] = item.get("value") if item else None
-
-        debt_parts = [bal.get("current_debt"), bal.get("noncurrent_debt")]
-        debt = sum(v for v in debt_parts if v is not None) if any(v is not None for v in debt_parts) else None
-        cash = bal.get("cash")
-        ev = (
-            (market_cap + debt - cash)
-            if market_cap is not None and debt is not None and cash is not None
-            else None
-        )
-
-        multiples = {
-            "p_e": None,
-            "p_fcf": None,
-            "p_ocf": None,
-            "ev_ebit": None,
-        }
-        if ltm:
-            if market_cap is not None and ltm["net_income"] > 0:
-                multiples["p_e"] = market_cap / ltm["net_income"]
-            if market_cap is not None and ltm["fcf"] > 0:
-                multiples["p_fcf"] = market_cap / ltm["fcf"]
-            if market_cap is not None and ltm["cfo"] > 0:
-                multiples["p_ocf"] = market_cap / ltm["cfo"]
-            if ev is not None and ltm["operating_income"] > 0:
-                multiples["ev_ebit"] = ev / ltm["operating_income"]
-
-        out.append({
-            "date": day,
-            "price": price,
-            "market_cap": market_cap,
-            "enterprise_value": ev,
-            "ltm": ltm,
-            "ltm_window": ltm_window,
-            "period_basis": "12M_LTM" if ltm else "INCOMPLETE_4Q",
-            "share_count": share_count,
-            "share_count_proxy": bool(sh and sh.get("proxy")),
-            "balance_asof": {
-                "cash_end": (valuation_latest_asof(instant.get("cash", []), day) or {}).get("period_end"),
-                "debt_end": max(
-                    [d for d in [
-                        (valuation_latest_asof(instant.get("current_debt", []), day) or {}).get("period_end"),
-                        (valuation_latest_asof(instant.get("noncurrent_debt", []), day) or {}).get("period_end"),
-                    ] if d],
-                    default=None,
-                ),
-            },
-            "multiples": multiples,
-        })
-    return out
 
 MARKET_CACHE_DIR=os.getenv("EQUITY_DATA_DIR", "/tmp/equity_intelligence_cache")
 MARKET_CACHE_TTL_SECONDS=int(os.getenv("TWELVEDATA_CACHE_TTL_SECONDS", "72000"))
@@ -572,44 +380,45 @@ def _cache_path(symbol):
     safe=re.sub(r"[^A-Z0-9._-]","_",symbol.upper())
     return os.path.join(MARKET_CACHE_DIR,f"twelve_{safe}_daily.json")
 
+def _td_series(symbol, adjust):
+    params={"symbol":symbol,"interval":"1day","outputsize":5000,"order":"ASC","adjust":adjust,"apikey":TWELVEDATA_API_KEY}
+    r=requests.get("https://api.twelvedata.com/time_series",params=params,timeout=35)
+    r.raise_for_status(); data=r.json()
+    if data.get("status")=="error" or not isinstance(data.get("values"),list):
+        raise RuntimeError(str(data.get("message") or data.get("code") or "Réponse Twelve Data invalide."))
+    out={}
+    for x in data["values"]:
+        day=(x.get("datetime") or "")[:10]; close=to_float(x.get("close"))
+        if day and close and close>0: out[day]=close
+    return out
+
 def twelve_daily_history(symbol, force_refresh=False):
-    """One daily time_series request per ticker per cache TTL; never called per chart point."""
+    """Deux requêtes par ticker et par durée de cache : cours ajustés des splits et cours bruts."""
     if not TWELVEDATA_API_KEY:
         raise HTTPException(503,"TWELVEDATA_API_KEY n'est pas configurée dans Render.")
-    path=_cache_path(symbol)
+    path=_cache_path(symbol).replace(".json","_v12.json")
     cached=None
     try:
         with open(path,"r",encoding="utf-8") as f: cached=json.load(f)
     except Exception: pass
-    age=(datetime.now(timezone.utc).timestamp()-cached.get("cached_epoch",0)) if cached else None
-    if cached and not force_refresh and age is not None and age<MARKET_CACHE_TTL_SECONDS:
-        return {"prices":cached.get("prices",[]),"cache":"hit","cached_at":cached.get("cached_at"),"api_calls_local":cached.get("api_calls_local",0)}
-
-    url="https://api.twelvedata.com/time_series"
-    params={"symbol":symbol,"interval":"1day","outputsize":5000,"order":"ASC","apikey":TWELVEDATA_API_KEY}
+    fresh=cached and datetime.now(timezone.utc).timestamp()-cached.get("cached_epoch",0)<MARKET_CACHE_TTL_SECONDS
+    if fresh and not force_refresh:
+        return {**cached,"cache":"hit"}
     try:
-        response=requests.get(url,params=params,timeout=35)
-        response.raise_for_status(); data=response.json()
-        if data.get("status")=="error" or data.get("code") or not isinstance(data.get("values"),list):
-            message=data.get("message") or data.get("code") or "Réponse historique Twelve Data invalide."
-            raise RuntimeError(str(message))
-        prices=[]
-        for x in data["values"]:
-            day=(x.get("datetime") or x.get("date") or "")[:10]
-            close=to_float(x.get("close"))
-            if day and close and close>0: prices.append({"date":day,"close":close})
-        prices.sort(key=lambda x:x["date"])
-        if not prices: raise RuntimeError("Aucun cours journalier retourné pour ce symbole.")
+        adj=_td_series(symbol,"splits"); warning=None
+        try: raw=_td_series(symbol,"none")
+        except Exception as exc:
+            raw={}; warning=f"Cours non ajustés indisponibles ({exc}) : multiples antérieurs à un split non fiables."
+        prices=[{"date":d,"close":c,"raw":raw.get(d,c)} for d,c in sorted(adj.items())]
+        if not prices: raise RuntimeError("Aucun cours journalier retourné.")
         now=datetime.now(timezone.utc)
-        calls=(cached.get("api_calls_local",0) if cached else 0)+1
-        payload={"symbol":symbol.upper(),"prices":prices,"cached_at":now.isoformat(),"cached_epoch":now.timestamp(),"api_calls_local":calls}
-        tmp=path+".tmp"
-        with open(tmp,"w",encoding="utf-8") as f: json.dump(payload,f,separators=(",",":"))
-        os.replace(tmp,path)
-        return {"prices":prices,"cache":"miss/refreshed","cached_at":payload["cached_at"],"api_calls_local":calls}
+        payload={"prices":prices,"cached_at":now.isoformat(),"cached_epoch":now.timestamp(),"warning":warning}
+        if raw:
+            with open(path+".tmp","w",encoding="utf-8") as f: json.dump(payload,f,separators=(",",":"))
+            os.replace(path+".tmp",path)
+        return {**payload,"cache":"miss/refreshed"}
     except Exception as exc:
-        if cached and cached.get("prices"):
-            return {"prices":cached["prices"],"cache":"stale-fallback","cached_at":cached.get("cached_at"),"warning":str(exc),"api_calls_local":cached.get("api_calls_local",0)}
+        if cached: return {**cached,"cache":"stale-fallback","warning":str(exc)}
         raise HTTPException(502,f"Twelve Data historique indisponible : {exc}")
 
 def twelve_quote(symbol):
@@ -649,194 +458,153 @@ def instant_metric_history(facts, metric):
                 rows[key]={"period_end":key,"value":v,"taxonomy":tax,"tag":tag,"form":x.get("form"),"filed":x.get("filed"),"unit":unit}
     return sorted(rows.values(),key=lambda z:z["period_end"])
 
-def build_company(symbol):
+COMPANY_CACHE = {}
+COMPANY_CACHE_TTL = 6*3600
+
+def load_company(symbol, refresh=False):
+    hit=COMPANY_CACHE.get(symbol)
+    if hit and not refresh and time.time()-hit["at"]<COMPANY_CACHE_TTL: return hit
     tickers=sec_get(TICKER_URL)
-    rec=None
-    for _,v in tickers.items():
-        if v.get("ticker","").upper()==symbol.upper(): rec=v; break
-    if not rec: raise HTTPException(404,"Ticker not found in SEC company_tickers.json")
+    rec=next((v for v in tickers.values() if v.get("ticker","").upper()==symbol),None)
+    if not rec: raise HTTPException(404,"Ticker introuvable dans company_tickers.json (SEC)")
     cik=str(rec["cik_str"]).zfill(10)
     sub=sec_get(SUB_URL.format(cik=cik)); facts=sec_get(FACTS_URL.format(cik=cik))
+    rpo={k:instant_metric_history(facts,k) for k in ("rpo","rpo_current")}
+    entry={"at":time.time(),"cik":cik,"sub":sub,"model":Model(facts),"rpo":rpo}
+    if len(COMPANY_CACHE)>=20: COMPANY_CACHE.pop(next(iter(COMPANY_CACHE)))  # mémoire Render limitée
+    COMPANY_CACHE[symbol]=entry
+    return entry
+
+def build_company(symbol, refresh=False):
+    c=load_company(symbol,refresh); cik=c["cik"]; sub=c["sub"]; model=c["model"]
     recent=sub.get("filings",{}).get("recent",{})
-    forms=["10-K","10-Q","20-F","40-F","6-K"]
     filings=[]
     for i,form in enumerate(recent.get("form",[])):
-        if form not in forms: continue
-        fm={"accessionNumber":recent["accessionNumber"][i],"primaryDocument":recent["primaryDocument"][i]}
-        filings.append({"filing_date":recent["filingDate"][i],"form":form,"period":recent["reportDate"][i],"accession":recent["accessionNumber"][i],"primary_document":recent["primaryDocument"][i],**source_for(cik,fm)})
+        if form not in ("10-K","10-Q","20-F","40-F","6-K"): continue
+        acc=recent["accessionNumber"][i]; doc=recent["primaryDocument"][i]
+        src=source_of(cik,{"accn":acc}); src["filing_url"]=(src["filing_url"] or "")+doc
+        filings.append({"filing_date":recent["filingDate"][i],"form":form,"period":recent["reportDate"][i],"primary_document":doc,**src})
         if len(filings)>=20: break
-    latest_k=max([f for f in filings if f["form"] in ("10-K","20-F","40-F")],key=lambda f:f["filing_date"],default={})
-    base_source=source_for(cik,latest_k)
 
-    quarterly=build_quarterly(facts)
-    # Attach diluted EPS where an actual 3-month EPS fact exists; never subtract annual EPS.
-    eps=_quarter_eps(facts)
-    eps_by_end={}
-    for e in eps:
-        eps_by_end.setdefault(e["end"],e)
-    for r in quarterly:
-        e=eps_by_end.get(r.get("period_end"))
-        if e:
-            r["eps_diluted"]=e["value"]
-            r.setdefault("provenance",{})["eps_diluted"]=e
-        else:
-            # Fallback only for a true quarter when diluted weighted-average shares
-            # are available for the same fiscal period. Never derive Q4 by subtracting EPS.
-            if r.get("quarter") in ("Q1","Q2","Q3") and r.get("net_income") is not None:
-                matches=[x for x in _quarterly_shares(facts) if str(x.get("fy"))==str(r.get("fy")) and str(x.get("fp","")).upper()==r.get("quarter") and 70<=x.get("days",0)<=120]
-                if matches:
-                    sh=max(matches,key=lambda x:(x.get("filed") or "",x.get("end") or ""))
-                    if sh.get("value") not in (None,0):
-                        r["eps_diluted"]=r["net_income"]/sh["value"]
-                        r.setdefault("provenance",{})["eps_diluted"]={"method":"Net income trimestriel / actions diluées moyennes trimestrielles",**sh}
+    today=date.today().isoformat()
+    st=model.state(today); bal=model.balance(today)
+    quarterly=build_quarterly(model,st); hist=build_annual(st,cik)
+    end=st["end"]
+    ltm=add_margins({**st["ltm"]}) if end else {}
+    warnings=[]
+    if end:
+        meta=st["meta"].get("revenue") or st["meta"].get("net_income") or {}
+        ltm.update({"end":end,"basis":meta.get("basis"),"label":f"Twelve Months Ended {end}","method":meta.get("method")})
+        ends=set(st["q"]["revenue"])|set(st["a"]["revenue"])
+        prior=year_before(end,ends)
+        if prior:
+            x=ltm_at(st["q"]["revenue"],st["a"]["revenue"],prior)
+            if x and x["value"] and ltm.get("revenue") is not None: ltm["revenue_yoy"]=ltm["revenue"]/x["value"]-1
+        if "operating_income" in ltm and "da" in ltm: ltm["ebitda"]=ltm["operating_income"]+ltm["da"]
 
-    # Annual/current metrics for the overview remain direct XBRL facts.
-    metrics={}
-    for metric in STANDARD_TAGS:
-        x=latest_annual(facts,metric) or latest_quarter(facts,metric) or latest_instant(facts,metric)
-        if not x: continue
-        metrics[metric]={**x,**base_source,"method":"direct XBRL fact","canonical_metric":metric}
-    def m(k): return metrics.get(k,{}).get("value")
-    revenue=m("revenue"); gp=m("gross_profit"); oi=m("operating_income"); ni=m("net_income"); cfo=m("cfo"); capex=m("capex")
-    assets=m("assets"); cash=m("cash"); eq=m("equity"); cd=m("current_debt"); ncd=m("noncurrent_debt")
-    if capex is not None: capex=abs(capex)
-    fcf=(cfo-capex) if cfo is not None and capex is not None else None
+    # Valorisation actuelle : mêmes formules que l'historique
+    market=twelve_quote(symbol)
+    factor=lambda d:1.0
+    try:
+        series=twelve_daily_history(symbol); factor=split_factor_fn(series["prices"])
+    except HTTPException as e:
+        warnings.append(f"Historique des cours indisponible, splits non vérifiés : {e.detail}")
+    annual_filer=not st["q"]["net_income"]
+    shares,share_src=model.share_count(today,factor,annual_filer)
+    if model.currency!="USD":
+        warnings.append(f"Comptes publiés en {model.currency} : multiples désactivés (cours en USD).")
+    if any(f["form"]=="20-F" for f in filings):
+        warnings.append("Déposant 20-F : vérifier la parité ADR / action ordinaire avant d'utiliser les multiples.")
+    if market.get("available") and market.get("price") and model.currency=="USD" and market.get("currency") in (None,"USD"):
+        cap,ev,mult=multiples_from(market["price"],shares,st["ltm"],bal)
+        market.update({"market_cap_estimated":cap,"enterprise_value_estimated":ev,"pe_ltm":mult["p_e"],"p_fcf":mult["p_fcf"],
+            "p_ocf":mult["p_ocf"],"ev_ebit":mult["ev_ebit"],"ev_ebitda":mult["ev_ebitda"],"share_source":share_src,
+            "valuation_method":"Capitalisation = cours × actions SEC ; flux sur 12 mois (LTM) ; dette et trésorerie au dernier bilan."})
+
+    # Ratios LTM
+    end_src=source_of(cik,(st["q"]["net_income"].get(end) or st["a"]["net_income"].get(end) or {})) if end else source_of(cik,{})
     ratios={}
     def ratio(name,val,method):
-        if val is not None: ratios[name]={"value":val,"method":method,**base_source}
-    if revenue:
-        ratio("gross_margin",gp/revenue if gp is not None else None,"Gross profit / Revenue")
-        ratio("operating_margin",oi/revenue if oi is not None else None,"Operating income / Revenue")
-        ratio("fcf_margin",fcf/revenue if fcf is not None else None,"(CFO - Capex) / Revenue")
-        ratio("cfo_margin",cfo/revenue if cfo is not None else None,"CFO / Revenue")
-    if eq and ni: ratio("roe",ni/eq,"Net income / ending equity (simplified; use average equity for production)")
-    invested=(eq+cd+ncd-cash) if all(v is not None for v in [eq,cd,ncd,cash]) else None
-    if invested and oi: ratio("roic",oi/invested,"Operating income / (Equity + debt - cash), simplified; NOPAT/average invested capital preferred")
-    if assets and (cd is not None or ncd is not None): ratio("debt_to_assets",((cd or 0)+(ncd or 0))/assets,"(Current debt + non-current debt) / assets")
+        if val is not None: ratios[name]={"value":val,"method":method,**end_src}
+    for name,label in (("gross_margin","Marge brute / CA"),("operating_margin","Résultat opérationnel / CA"),
+                       ("net_margin","Résultat net / CA"),("fcf_margin","(CFO − Capex) / CA"),("cfo_margin","CFO / CA")):
+        ratio(name,ltm.get(name),f"{label} · LTM au {end}")
+    def inst(tags,at):
+        for t in tags:
+            rows={e:r for (_,e),r in snapshot(model.inst[t],today).items()}
+            if at in rows: return rows[at]["value"]
+        return None
+    eq_tags=["StockholdersEquity","StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest","Equity"]
+    equity=inst(eq_tags,bal["end"]); assets=inst(["Assets"],bal["end"])
+    ni=ltm.get("net_income"); oi=ltm.get("operating_income"); fcf=ltm.get("fcf")
+    if equity and equity>0 and ni is not None:
+        all_eq={e for t in eq_tags for (_,e) in model.inst[t]}
+        prior=year_before(bal["end"],all_eq); prev=inst(eq_tags,prior) if prior else None
+        ratio("roe",ni/((equity+prev)/2 if prev and prev>0 else equity),"Résultat net LTM / capitaux propres moyens")
+    if bal["debt"] is not None and equity is not None:
+        invested=equity+bal["debt"]-bal["cash"]
+        if invested>0 and oi is not None: ratio("roic",oi/invested,"EBIT LTM avant impôt / (capitaux propres + dette − trésorerie)")
+        if assets: ratio("debt_to_assets",bal["debt"]/assets,"Dette financière / actifs")
+        if fcf and fcf>0: ratio("net_debt_to_fcf",(bal["debt"]-bal["cash"])/fcf,"(Dette − trésorerie) / FCF LTM (en années)")
 
-    history={}
-    for metric in ["revenue","gross_profit","operating_income","net_income","cfo","capex","da"]:
-        for year,(val,tax,tag,x) in annual_history(facts,metric).items():
-            history.setdefault(year,{})[metric]=abs(val) if metric=="capex" else val
-            history[year]["source"]={**base_source,"taxonomy":tax,"tag":tag,"period_end":x.get("end"),"form":x.get("form")}
-    hist=[]
-    for year in sorted(history,reverse=True)[:10]:
-        z=history[year]; z["year"]=year; z["fcf"]=(z.get("cfo")-z.get("capex")) if z.get("cfo") is not None and z.get("capex") is not None else None; hist.append(z)
-    for i,z in enumerate(hist):
-        rev=z.get("revenue")
-        if rev:
-            z["gross_margin"]=z["gross_profit"]/rev if z.get("gross_profit") is not None else None
-            z["operating_margin"]=z["operating_income"]/rev if z.get("operating_income") is not None else None
-            z["net_margin"]=z["net_income"]/rev if z.get("net_income") is not None else None
-            z["fcf_margin"]=z["fcf"]/rev if z.get("fcf") is not None else None
-            z["cfo_margin"]=z["cfo"]/rev if z.get("cfo") is not None else None
-        if i+1<len(hist) and hist[i+1].get("revenue") not in (None,0) and rev is not None:
-            z["revenue_yoy"]=rev/hist[i+1]["revenue"]-1
+    # KPI normalisés : flux = LTM, stocks = dernier bilan
+    metrics={}
+    def metric(name,val,period,method):
+        if val is not None: metrics[name]={"value":val,"period":period,"method":method,"canonical_metric":name,"kind":"money",**end_src}
+    for k in ("revenue","gross_profit","operating_income","net_income","cfo","capex","da","fcf","ebitda"):
+        metric(k,ltm.get(k),f"LTM 12M au {end}",ltm.get("method"))
+    for k,v in (("cash",bal["cash"]),("debt",bal["debt"]),("equity",equity),("assets",assets)):
+        metric(k,v,f"Bilan au {bal['end']}","Dernier bilan publié")
 
-    # LTM from the four latest fiscal quarters, not from an arbitrary 90-day fact.
-    ltmq=quarterly[-4:] if len(quarterly)>=4 else []
-    ltm={}
-    if len(ltmq)==4:
-        for k in ["revenue","gross_profit","operating_income","net_income","cfo","capex","da","fcf"]:
-            vals=[q.get(k) for q in ltmq]
-            if all(v is not None for v in vals): ltm[k]=sum(vals)
-        if ltm.get("revenue"):
-            ltm["gross_margin"]=ltm.get("gross_profit",0)/ltm["revenue"] if ltm.get("gross_profit") is not None else None
-            ltm["operating_margin"]=ltm.get("operating_income",0)/ltm["revenue"] if ltm.get("operating_income") is not None else None
-            ltm["net_margin"]=ltm.get("net_income",0)/ltm["revenue"] if ltm.get("net_income") is not None else None
-            ltm["fcf_margin"]=ltm.get("fcf",0)/ltm["revenue"] if ltm.get("fcf") is not None else None
-        if ltm.get("fcf") is not None and ltm.get("net_income") not in (None,0): ltm["fcf_conversion"]=ltm["fcf"]/ltm["net_income"]
-    if ltm.get("operating_income") is not None and ltm.get("da") is not None:
-        ltm["ebitda"]=ltm["operating_income"]+ltm["da"]
-
-    # Diluted shares: use latest quarterly weighted average as a denominator only; do not subtract.
-    share_candidates=_quarterly_shares(facts)
-    latest_share=max(share_candidates,key=lambda x:(x.get("end") or "",x.get("filed") or ""),default=None)
-    diluted_shares=latest_share.get("value") if latest_share else None
-    last4=quarterly[-4:] if len(quarterly)>=4 else []
-    eps_values=[q.get("eps_diluted") for q in last4]
-    if len(last4)==4 and all(v is not None for v in eps_values):
-        annual_eps=sum(eps_values)
-    else:
-        matched_shares=[]
-        for q in last4:
-            matches=[x for x in share_candidates if str(x.get("fy"))==str(q.get("fy")) and str(x.get("fp","")).upper()==str(q.get("quarter")) and 70<=x.get("days",0)<=120]
-            if matches: matched_shares.append(max(matches,key=lambda x:(x.get("filed") or "",x.get("end") or ""))["value"])
-        avg_shares=(sum(matched_shares)/len(matched_shares)) if matched_shares else diluted_shares
-        annual_eps=(ltm.get("net_income")/avg_shares) if ltm.get("net_income") is not None and avg_shares else None
-    investor={"quarterly_count":len(quarterly),"latest_period":quarterly[-1].get("period_end") if quarterly else None,
-              "revenue_ltm":ltm.get("revenue"),"operating_income_ltm":ltm.get("operating_income"),"fcf_ltm":ltm.get("fcf"),"ocf_ltm":ltm.get("cfo"),
-              "ebitda_ltm":ltm.get("ebitda"),"annual_eps":annual_eps,"diluted_shares":diluted_shares,
-              "fcf_per_share":(ltm.get("fcf")/diluted_shares if ltm.get("fcf") is not None and diluted_shares else None),
-              "ocf_per_share":(ltm.get("cfo")/diluted_shares if ltm.get("cfo") is not None and diluted_shares else None)}
-
-
-    # RPO is a disclosed remaining-performance-obligation measure, not a universal backlog.
-    rpo_history=instant_metric_history(facts,"rpo")
-    rpo_current_history=instant_metric_history(facts,"rpo_current")
-    backlog={"rpo":rpo_history[-1] if rpo_history else None,
-             "current_rpo":rpo_current_history[-1] if rpo_current_history else None,
-             "history":rpo_history[-12:],"current_history":rpo_current_history[-12:],
-             "definition":"RPO / obligations de performance restantes publiées en XBRL. Ce n'est pas nécessairement le backlog commercial total."}
-
-    market=twelve_quote(symbol)
-    if market.get("available") and market.get("price") is not None:
-        price=market["price"]
-        eps=annual_eps
-        fcfps=investor.get("fcf_per_share")
-        ocfps=investor.get("ocf_per_share")
-        market["pe_ltm"]=price/eps if eps is not None and eps>0 else None
-        market["p_fcf"]=price/fcfps if fcfps is not None and fcfps>0 else None
-        market["p_ocf"]=price/ocfps if ocfps is not None and ocfps>0 else None
-        if diluted_shares:
-            market["market_cap_estimated"]=price*diluted_shares
-        debt=(m("current_debt") or 0)+(m("noncurrent_debt") or 0)
-        cash_value=m("cash")
-        ev=(market.get("market_cap_estimated")+debt-cash_value) if market.get("market_cap_estimated") is not None and cash_value is not None else None
-        market["enterprise_value_estimated"]=ev
-        ebitda=investor.get("ebitda_ltm")
-        market["ev_ebitda"]=ev/ebitda if ev is not None and ebitda not in (None,0) else None
-        market["valuation_method"]="Cours Twelve Data × actions diluées SEC ; dette et trésorerie SEC. Capitalisation/EV estimées à partir des données disponibles."
-
-    # Inflection signal uses comparable YoY quarters and requires several corroborating metrics.
-    inf={"label":"Neutre / mixte","reason":"Pas assez de séries comparables pour confirmer une inflexion."}
-    if len(quarterly)>=5:
-        cur=quarterly[-1]; prev=quarterly[-5]
-        rg=cur.get("revenue_yoy"); mg=(cur.get("gross_margin")-prev.get("gross_margin")) if cur.get("gross_margin") is not None and prev.get("gross_margin") is not None else None
-        fg=(cur.get("fcf")/prev.get("fcf")-1) if cur.get("fcf") is not None and prev.get("fcf") not in (None,0) else None
-        if rg is not None and mg is not None and fg is not None:
-            if rg>0 and mg>0 and fg>0: inf={"label":"Inflexion positive","reason":f"CA YoY {rg*100:.1f}%, marge brute +{mg*100:.1f} pt, FCF YoY {fg*100:.1f}%."}
-            elif rg>0 and mg<0 and (fg is None or fg<=0): inf={"label":"Inflexion négative","reason":f"CA encore en croissance ({rg*100:.1f}%) mais pression sur marge brute ({mg*100:.1f} pt) et FCF."}
-            else: inf={"label":"Mixte","reason":f"CA YoY {rg*100:.1f}%, variation marge brute {mg*100:+.1f} pt, FCF YoY {fg*100:+.1f}%."}
-    signals={"inflection":inf}
-    if len(hist)>=2 and hist[1].get("revenue"):
-        g=(hist[0].get("revenue")/hist[1]["revenue"]-1) if hist[0].get("revenue") is not None else None
-        signals["growth"]={"label":f"{g*100:.1f}% YoY" if g is not None else "—","reason":"Revenue annual growth from primary XBRL facts."}
-    if "operating_margin" in ratios: signals["margin"]={"label":f"{ratios['operating_margin']['value']*100:.1f}%","reason":"Current operating margin."}
-    if "fcf_margin" in ratios: signals["cash"]={"label":f"{ratios['fcf_margin']['value']*100:.1f}%","reason":"FCF margin calculated from CFO and absolute Capex."}
-    if "debt_to_assets" in ratios: signals["balance"]={"label":f"{ratios['debt_to_assets']['value']*100:.1f}%","reason":"Debt / assets using identified debt tags."}
-    signals["capital"]={"label":"À analyser","reason":"Share count/SBC/buyback pipeline requires additional facts and notes."}
-    required=["revenue","operating_income","cfo","capex","assets","cash","equity"]
-    coverage=sum(1 for k in required if k in metrics)/len(required); quality=int(round(100*coverage))
-    signals["evidence"]={"label":f"{quality}%","reason":"Coverage of required SEC/XBRL metric families."}
-    components={"Evidence":{"score":quality,"reason":"Coverage of required primary financial facts."},"Growth":{"score":50,"reason":"Automated engine intentionally avoids converting one growth observation into a business-quality score."},"Margins":{"score":50,"reason":"Needs multi-year trend and peer comparison."},"Balance":{"score":50,"reason":"Needs maturities, leases and net debt context."},"Moat":{"score":None,"reason":"Qualitative evidence must be sourced separately."}}
-    numeric=[v["score"] for v in components.values() if isinstance(v.get("score"),(int,float))]; total=round(sum(numeric)/max(1,len(numeric)))
-
+    # Faits XBRL bruts avec la durée réelle de chaque chiffre
     facts_rows=[]
-    for metric in ["revenue","gross_profit","operating_income","net_income","cfo","capex","assets","cash","equity"]:
-        x=latest_annual(facts,metric) or latest_quarter(facts,metric) or latest_instant(facts,metric)
-        if x: facts_rows.append({**x,"canonical_metric":metric,**base_source})
-    audit=[]
-    for name,v in metrics.items():
-        audit.append({"id":f"metric:{name}","metric":name,"value":v.get("value"),"method":v.get("method"),"source_name":v.get("source_name"),"filing_url":v.get("filing_url"),"retrieved_at":v.get("retrieved_at"),"tag":v.get("tag"),"period_end":v.get("period_end"),"unit":v.get("unit")})
-    for name,v in ratios.items(): audit.append({"id":f"ratio:{name}","metric":name,"value":v.get("value"),"formula":v.get("method"),"source_name":v.get("source_name"),"filing_url":v.get("filing_url"),"retrieved_at":v.get("retrieved_at")})
+    for m in FLOW_METRICS:
+        rows=sorted(snapshot(model.flows[m],today).values(),key=lambda r:(r["end"],r["start"]),reverse=True)[:8]
+        for r in rows:
+            facts_rows.append({**r,**source_of(cik,r),"canonical_metric":m,"period_end":r["end"],"period":period_label(r["start"],r["end"])})
 
-    valuation_fundamentals=build_valuation_fundamentals(facts,quarterly)
-    VALUATION_FUNDAMENTALS_CACHE[symbol.upper()]=valuation_fundamentals
-    return {"company":{"ticker":symbol.upper(),"name":sub.get("name"),"cik":cik,"exchange":sub.get("exchanges",[None])[0] if sub.get("exchanges") else None,"jurisdiction":sub.get("stateOfIncorporation"),"form_family":"SEC/US","taxonomy":"US-GAAP / XBRL"},
-            "filings":filings,"facts":facts_rows,"metrics":{k:(v|{"kind":"money"}) for k,v in metrics.items()},"ratios":ratios,"history":hist,"quarterly":quarterly,"investor":investor,"ltm":ltm,"signals":signals,"market":market,"backlog":backlog,"valuation_fundamentals":valuation_fundamentals,
-            "quality":{"score":quality,"required":required},"score":{"total":total,"components":components,"interpretation":"Score partiel : ne pas interpréter comme une recommandation tant que qualitative, peers et valorisation ne sont pas documentés."},"audit":audit}
+    diluted_row=max(snapshot(model.diluted,today).values(),key=lambda r:(r["end"],r["filed"]),default=None)
+    diluted=diluted_row["value"]*factor(diluted_row["filed"]) if diluted_row else None
+    per=lambda v: v/diluted if v is not None and diluted else None
+    investor={"quarterly_count":len(quarterly),"latest_period":end,"revenue_ltm":ltm.get("revenue"),"operating_income_ltm":oi,
+              "fcf_ltm":fcf,"ocf_ltm":ltm.get("cfo"),"ebitda_ltm":ltm.get("ebitda"),"diluted_shares":diluted,
+              "annual_eps":per(ni),"fcf_per_share":per(fcf),"ocf_per_share":per(ltm.get("cfo"))}
 
+    hrpo=c["rpo"]
+    backlog={"rpo":(hrpo["rpo"] or [None])[-1],"current_rpo":(hrpo["rpo_current"] or [None])[-1],
+             "history":hrpo["rpo"][-12:],"current_history":hrpo["rpo_current"][-12:],
+             "definition":"RPO publié en XBRL. Ce n'est pas nécessairement le backlog commercial total."}
+
+    inf={"label":"Neutre / mixte","reason":"Pas assez de trimestres comparables."}
+    if quarterly:
+        cur=quarterly[-1]; by_end={q["period_end"]:q for q in quarterly}
+        p=by_end.get(year_before(cur["period_end"],by_end) or "")
+        if p and None not in (cur.get("revenue_yoy"),cur.get("gross_margin"),p.get("gross_margin"),cur.get("fcf")) and p.get("fcf"):
+            rg=cur["revenue_yoy"]; mg=cur["gross_margin"]-p["gross_margin"]; fg=(cur["fcf"]-p["fcf"])/abs(p["fcf"])
+            label="Inflexion positive" if rg>0 and mg>0 and fg>0 else "Inflexion négative" if mg<0 and fg<0 else "Mixte"
+            inf={"label":label,"reason":f"Trimestre vs même trimestre N-1 : CA {rg*100:+.1f} %, marge brute {mg*100:+.1f} pt, FCF {fg*100:+.1f} %."}
+    signals={"inflection":inf}
+    def sig(k,name,reason):
+        if name in ratios: signals[k]={"label":f"{ratios[name]['value']*100:.1f} %","reason":reason}
+    sig("margin","operating_margin","Marge opérationnelle LTM."); sig("cash","fcf_margin","Marge FCF LTM.")
+    sig("balance","debt_to_assets","Dette financière / actifs.")
+    if ltm.get("revenue_yoy") is not None: signals["growth"]={"label":f"{ltm['revenue_yoy']*100:+.1f} %","reason":"CA LTM vs LTM un an plus tôt."}
+    signals["capital"]={"label":"À analyser","reason":"Dilution, SBC et rachats : à documenter dans le dossier."}
+    required=["revenue","operating_income","cfo","capex","assets","cash","equity"]
+    quality=round(100*sum(k in metrics for k in required)/len(required))
+    signals["evidence"]={"label":f"{quality} %","reason":"Couverture des familles SEC/XBRL requises."}
+    components={"Evidence":{"score":quality,"reason":"Couverture des données primaires."},"Growth":{"score":50,"reason":"Valeur neutre : à juger dans le dossier."},
+                "Margins":{"score":50,"reason":"Valeur neutre : tendance et pairs à analyser."},"Balance":{"score":50,"reason":"Valeur neutre : échéances et leases à analyser."}}
+    total=round(sum(v["score"] for v in components.values())/len(components))
+
+    audit=[{"id":f"metric:{n}","metric":n,"value":v["value"],"method":f"{v['period']} · {v.get('method') or ''}","source_name":v["source_name"],"filing_url":v["filing_url"],"retrieved_at":v["retrieved_at"]} for n,v in metrics.items()]
+    audit+=[{"id":f"ratio:{n}","metric":n,"value":v["value"],"formula":v["method"],"source_name":v["source_name"],"filing_url":v["filing_url"],"retrieved_at":v["retrieved_at"]} for n,v in ratios.items()]
+
+    return {"company":{"ticker":symbol,"name":sub.get("name"),"cik":cik,"exchange":(sub.get("exchanges") or [None])[0],
+                       "jurisdiction":sub.get("stateOfIncorporation"),"currency":model.currency,"form_family":"SEC/US","taxonomy":"XBRL"},
+            "filings":filings,"facts":facts_rows,"metrics":metrics,"ratios":ratios,"history":hist,"quarterly":quarterly[-40:],"investor":investor,
+            "ltm":ltm,"signals":signals,"market":market,"backlog":backlog,"warnings":warnings,"quality":{"score":quality,"required":required},
+            "score":{"total":total,"components":components,"interpretation":"Score partiel, ce n'est pas une recommandation."},"audit":audit}
 
 def _num_cell(value):
     """Parse numeric cells and human-entered strings such as '2,61 B' or '666 M'."""
@@ -874,7 +642,7 @@ def _num_cell(value):
 def _formula_ticker(cell_value):
     if not isinstance(cell_value,str): return None
     m=re.search(r'GOOGLEFINANCE\(\s*""([^"]+)""',cell_value,re.I)
-    return m.group(1).strip().upper() if m else None
+    return m.group(1).strip().upper().split(":")[-1] if m else None
 
 def _row_label(ws,row):
     return str(ws.cell(row,2).value or "").strip().lower()
@@ -891,7 +659,8 @@ def _money_billions(value, suffix, label, revenue_b=None):
 def parse_forecast_workbook(file_bytes, filename):
     try:
         import openpyxl
-        wb=openpyxl.load_workbook(BytesIO(file_bytes),data_only=False,read_only=False)
+        wb=openpyxl.load_workbook(BytesIO(file_bytes),data_only=True,read_only=False)
+        wbf=openpyxl.load_workbook(BytesIO(file_bytes),data_only=False,read_only=False)
     except Exception as e:
         raise HTTPException(400,f"Fichier Excel illisible : {e}")
     companies={}
@@ -899,9 +668,14 @@ def parse_forecast_workbook(file_bytes, filename):
     for ws in wb.worksheets:
         if str(ws["B11"].value or "").strip().lower() not in ("years","year","années","annees"):
             continue
-        ticker=_formula_ticker(ws["C5"].value)
+        ticker=_formula_ticker(wbf[ws.title]["C5"].value)
         if not ticker:
             skipped.append(ws.title); continue
+        # repli : classeur sans valeurs mises en cache (formules jamais calculées)
+        for row in wbf[ws.title].iter_rows():
+            for f in row:
+                if ws[f.coordinate].value is None and isinstance(f.value,str) and f.value.startswith("="):
+                    ws[f.coordinate].value=f.value
         years=[]
         for c in range(3,10):
             y,_=_num_cell(ws.cell(11,c).value)
@@ -977,23 +751,52 @@ async def import_forecasts(file: UploadFile = File(...)):
     return parse_forecast_workbook(data,filename)
 
 
+APP_ACCESS_TOKEN = os.getenv("APP_ACCESS_TOKEN","").strip()
+GOOGLE_SHEET_ID = os.getenv("GOOGLE_SHEET_ID","").strip()
+GOOGLE_SA_JSON = os.getenv("GOOGLE_SERVICE_ACCOUNT_JSON","").strip()
+
+def download_google_sheet(sheet_id):
+    """Feuille privée : compte de service (recommandé). Sinon : partage « tous les utilisateurs disposant du lien »."""
+    if GOOGLE_SA_JSON:
+        from google.oauth2 import service_account
+        from google.auth.transport.requests import AuthorizedSession
+        creds=service_account.Credentials.from_service_account_info(json.loads(GOOGLE_SA_JSON),scopes=["https://www.googleapis.com/auth/drive.readonly"])
+        r=AuthorizedSession(creds).get(f"https://www.googleapis.com/drive/v3/files/{sheet_id}/export",
+            params={"mimeType":"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"},timeout=45)
+    else:
+        r=requests.get(f"https://docs.google.com/spreadsheets/d/{sheet_id}/export",params={"format":"xlsx"},timeout=45)
+    if r.status_code!=200 or r.content[:2]!=b"PK":
+        raise HTTPException(502,"Feuille inaccessible : vérifie le partage (compte de service ou lien en lecture).")
+    return r.content
+
+@APP.post("/api/forecasts/sheet")
+def import_google_sheet(payload: dict = Body(default={}), x_app_token: str = Header(default="")):
+    # Avec un compte de service, le serveur lit une feuille privée : un jeton est obligatoire.
+    if GOOGLE_SA_JSON and not APP_ACCESS_TOKEN:
+        raise HTTPException(503,"Définis APP_ACCESS_TOKEN dans Render avant d'utiliser le compte de service.")
+    if APP_ACCESS_TOKEN and not hmac.compare_digest(x_app_token.encode(),APP_ACCESS_TOKEN.encode()):
+        raise HTTPException(401,"Jeton d'accès incorrect.")
+    url=str(payload.get("url") or "").strip()
+    if url:
+        m=re.search(r"/d/([A-Za-z0-9_-]{20,})",url) or re.fullmatch(r"([A-Za-z0-9_-]{20,})",url)
+        if not m: raise HTTPException(400,"Lien Google Sheets non reconnu.")
+        sheet_id=m.group(1)
+    else:
+        sheet_id=GOOGLE_SHEET_ID
+    if not sheet_id: raise HTTPException(400,"Colle le lien de la feuille ou définis GOOGLE_SHEET_ID dans Render.")
+    return parse_forecast_workbook(download_google_sheet(sheet_id),"Google Sheet CTO")
+
 @APP.get("/api/valuation/history")
 def valuation_history(symbol:str, refresh:bool=False):
     symbol=symbol.strip().upper()
     if not re.fullmatch(r"[A-Z0-9.\-]{1,12}",symbol): raise HTTPException(400,"Invalid symbol")
-    fundamentals=VALUATION_FUNDAMENTALS_CACHE.get(symbol)
-    if fundamentals is None:
-        # Supports direct API calls after a server restart; SEC fundamentals are still primary source.
-        build_company(symbol)
-        fundamentals=VALUATION_FUNDAMENTALS_CACHE.get(symbol)
+    c=load_company(symbol)
     market=twelve_daily_history(symbol,force_refresh=refresh)
-    points=calculate_daily_multiples(market["prices"],fundamentals or {})
-    return {"ticker":symbol,"provider":"Twelve Data","interval":"1day","points":points,
-            "price_points":len(market["prices"]),"multiple_points":len(points),"cache":market.get("cache"),
-            "cached_at":market.get("cached_at"),"api_calls_local":market.get("api_calls_local"),
-            "warning":market.get("warning"),
-            "method":"Cours journalier Twelve Data × capitalisation calculée avec les actions SEC publiées à la date ; multiples sur les 4 derniers trimestres connus à cette date.",
-            "limitations":["Historique limité aux 5 000 observations journalières renvoyées par Twelve Data.","Si les actions ordinaires en circulation ne sont pas publiées, la série peut être incomplète ; les actions diluées moyennes sont alors un proxy.","Les multiples historiques ne sont calculés que si quatre trimestres et les données de bilan nécessaires étaient publiés à la date considérée.","P/NTM et PEG historiques non reconstruits : il faudrait des archives de prévisions datées, non fournies par le classeur actuel."]}
+    points=calculate_daily_multiples(market["prices"],c["model"])
+    return {"ticker":symbol,"provider":"Twelve Data","points":points,"price_points":len(market["prices"]),"multiple_points":len(points),
+            "cache":market.get("cache"),"cached_at":market.get("cached_at"),"warning":market.get("warning"),
+            "method":"LTM = 12 mois publiés à la date (exercice ou 4 trimestres consécutifs). Actions SEC corrigées des splits.",
+            "limitations":["Dividendes non ajoutés au cours. Spin-offs à contrôler.","Multiple vide si perte, donnée manquante ou comptes trop anciens.","XBRL disponible à partir de 2009-2011 environ."]}
 
 @APP.get("/")
 def home():
@@ -1001,23 +804,25 @@ def home():
 
 @APP.get("/health")
 def health():
-    return {"ok":True,"service":"Equity Intelligence SEC Engine","version":"1.0","sec_user_agent_configured":bool(UA and "@" in UA),"twelve_data_configured":bool(TWELVEDATA_API_KEY),"forecast_import":"xlsx","retrieved_at":datetime.now(timezone.utc).isoformat()}
+    return {"ok":True,"service":"Equity Intelligence SEC Engine","version":"12","sec_user_agent_configured":bool(UA and "@" in UA),"twelve_data_configured":bool(TWELVEDATA_API_KEY),"forecast_import":"xlsx + Google Sheet","sheet_token_required":bool(APP_ACCESS_TOKEN),"retrieved_at":datetime.now(timezone.utc).isoformat()}
 
 @APP.get("/health/sec")
 def health_sec():
     try:
         data=sec_get(TICKER_URL)
-        return {"ok":True,"sec_access":True,"ticker_count":len(data),"user_agent":UA,"retrieved_at":datetime.now(timezone.utc).isoformat()}
+        return {"ok":True,"sec_access":True,"ticker_count":len(data),"retrieved_at":datetime.now(timezone.utc).isoformat()}
     except Exception as e:
-        return {"ok":False,"sec_access":False,"error":str(e),"user_agent":UA,"retrieved_at":datetime.now(timezone.utc).isoformat()}
+        return {"ok":False,"sec_access":False,"error":str(e),"retrieved_at":datetime.now(timezone.utc).isoformat()}
 
 @APP.get("/api/company")
-def company(symbol:str):
+def company(symbol:str, refresh:bool=False):
     symbol=symbol.strip().upper()
     if not re.fullmatch(r"[A-Z0-9.\-]{1,12}",symbol):
         raise HTTPException(400,"Invalid symbol")
     try:
-        return build_company(symbol)
+        return build_company(symbol,refresh)
+    except HTTPException:
+        raise
     except requests.HTTPError as e:
         raise HTTPException(502,f"SEC request failed: {e}")
     except Exception as e:
